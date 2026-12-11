@@ -9,12 +9,12 @@ const error_set = error{
     MissingBuildFileWatcherRegistration,
 };
 const Error = error_set ||
-    zitron.FixtureError ||
-    std.process.SpawnError ||
-    std.process.Args.Iterator.InitError ||
-    std.process.Child.WaitError ||
-    lsp.Transport.ReadError ||
-    lsp.Transport.WriteError ||
+    FixtureError ||
+    SpawnError ||
+    Args.Iterator.InitError ||
+    Child.WaitError ||
+    Transport.ReadError ||
+    Transport.WriteError ||
     JsonParseError ||
     std.Io.Dir.RealPathFileAllocError ||
     OOM ||
@@ -33,9 +33,9 @@ var saw_inlay_hints_refresh = false;
 var saw_build_file_watcher_registration = false;
 
 /// Runs the end-to-end stdio smoke client against the built server binary.
-pub fn main(init: std.process.Init) Error!void {
+pub fn main(init: Init) Error!void {
     const allocator = init.gpa;
-    var args = try std.process.Args.Iterator.initAllocator(init.minimal.args, allocator);
+    var args = try Args.Iterator.initAllocator(init.minimal.args, allocator);
     defer args.deinit();
 
     _ = args.skip();
@@ -54,7 +54,7 @@ pub fn main(init: std.process.Init) Error!void {
     errdefer child.kill(init.io);
 
     var read_buffer: [4096]u8 = undefined;
-    var transport = lsp.Transport.Stdio.init(
+    var transport = Transport.Stdio.init(
         &read_buffer,
         child.stdout.?,
         child.stdin.?,
@@ -65,7 +65,7 @@ pub fn main(init: std.process.Init) Error!void {
         allocator,
         .{ .number = 1 },
         "initialize",
-        lsp.ParamsType("initialize"),
+        ParamsType("initialize"),
         .{
             .processId = null,
             .clientInfo = .{ .name = "zitron-ls-test-client" },
@@ -91,7 +91,7 @@ pub fn main(init: std.process.Init) Error!void {
         init.io,
         allocator,
         "initialized",
-        lsp.ParamsType("initialized"),
+        ParamsType("initialized"),
         .{},
         .{ .emit_null_optional_fields = false },
     );
@@ -100,7 +100,7 @@ pub fn main(init: std.process.Init) Error!void {
         init.io,
         allocator,
         "textDocument/didOpen",
-        lsp.ParamsType("textDocument/didOpen"),
+        ParamsType("textDocument/didOpen"),
         .{
             .textDocument = .{
                 .uri = fixture_uri,
@@ -136,7 +136,7 @@ pub fn main(init: std.process.Init) Error!void {
             init.io,
             allocator,
             "textDocument/didChange",
-            lsp.ParamsType("textDocument/didChange"),
+            ParamsType("textDocument/didChange"),
             .{
                 .textDocument = .{
                     .uri = fixture_uri,
@@ -162,7 +162,7 @@ pub fn main(init: std.process.Init) Error!void {
         allocator,
         .{ .number = 3 },
         "textDocument/hover",
-        lsp.ParamsType("textDocument/hover"),
+        ParamsType("textDocument/hover"),
         .{
             .textDocument = .{ .uri = fixture_uri },
             .position = try positionOfTextAfter(
@@ -173,19 +173,32 @@ pub fn main(init: std.process.Init) Error!void {
         },
         .{ .emit_null_optional_fields = false },
     );
-    try expectHoverResponse(init.io, allocator, &transport.transport, 3, "```zitron\n%type statement_list {?*PList}\n```");
+    try expectHoverResponse(
+        init.io,
+        allocator,
+        &transport.transport,
+        3,
+        "```zitron\n%type statement_list {?*PList}\n```",
+    );
 
-    const document_rule_index = try byteIndexOf(fixture_text, "document ::= statement_list");
+    const document_rule_index = try byteIndexOf(
+        fixture_text,
+        "document ::= statement_list",
+    );
 
     try transport.transport.writeRequest(
         init.io,
         allocator,
         .{ .number = 4 },
         "textDocument/definition",
-        lsp.ParamsType("textDocument/definition"),
+        ParamsType("textDocument/definition"),
         .{
             .textDocument = .{ .uri = fixture_uri },
-            .position = try positionOfTextAfter(fixture_text, document_rule_index + "document ::= ".len, "statement_list"),
+            .position = try positionOfTextAfter(
+                fixture_text,
+                document_rule_index + "document ::= ".len,
+                "statement_list",
+            ),
         },
         .{ .emit_null_optional_fields = false },
     );
@@ -196,7 +209,7 @@ pub fn main(init: std.process.Init) Error!void {
         allocator,
         .{ .number = 5 },
         "textDocument/hover",
-        lsp.ParamsType("textDocument/hover"),
+        ParamsType("textDocument/hover"),
         .{
             .textDocument = .{ .uri = fixture_uri },
             .position = try positionOfText(fixture_text, "Pik.init"),
@@ -211,7 +224,7 @@ pub fn main(init: std.process.Init) Error!void {
         init.io,
         allocator,
         "workspace/didChangeWatchedFiles",
-        lsp.ParamsType("workspace/didChangeWatchedFiles"),
+        ParamsType("workspace/didChangeWatchedFiles"),
         .{ .changes = &.{.{
             .uri = build_uri,
             .type = .Changed,
@@ -224,10 +237,14 @@ pub fn main(init: std.process.Init) Error!void {
         allocator,
         .{ .number = 6 },
         "textDocument/references",
-        lsp.ParamsType("textDocument/references"),
+        ParamsType("textDocument/references"),
         .{
             .textDocument = .{ .uri = fixture_uri },
-            .position = try positionOfTextAfter(fixture_text, document_rule_index + "document ::= ".len, "statement_list"),
+            .position = try positionOfTextAfter(
+                fixture_text,
+                document_rule_index + "document ::= ".len,
+                "statement_list",
+            ),
             .context = .{ .includeDeclaration = false },
         },
         .{ .emit_null_optional_fields = false },
@@ -240,10 +257,14 @@ pub fn main(init: std.process.Init) Error!void {
         allocator,
         .{ .number = 7 },
         "textDocument/completion",
-        lsp.ParamsType("textDocument/completion"),
+        ParamsType("textDocument/completion"),
         .{
             .textDocument = .{ .uri = fixture_uri },
-            .position = lsp.offsets.indexToPosition(fixture_text, token_type_anchor + 2, offset_encoding),
+            .position = lsp.offsets.indexToPosition(
+                fixture_text,
+                token_type_anchor + 2,
+                offset_encoding,
+            ),
         },
         .{ .emit_null_optional_fields = false },
     );
@@ -254,7 +275,7 @@ pub fn main(init: std.process.Init) Error!void {
         allocator,
         .{ .number = 8 },
         "textDocument/documentSymbol",
-        lsp.ParamsType("textDocument/documentSymbol"),
+        ParamsType("textDocument/documentSymbol"),
         .{
             .textDocument = .{ .uri = fixture_uri },
         },
@@ -265,9 +286,13 @@ pub fn main(init: std.process.Init) Error!void {
     const pik_init_position = try positionOfText(fixture_text, "Pik.init");
     const pik_init_call_position = try positionAfterText(fixture_text, "Pik.init(");
     const pik_member_position = try positionAfterText(fixture_text, "Pik.");
-    const full_range = lsp.types.flat.Range{
-        .start = lsp.types.flat.Position{ .line = 0, .character = 0 },
-        .end = lsp.offsets.indexToPosition(fixture_text, fixture_text.len, offset_encoding),
+    const full_range = Range{
+        .start = Position{ .line = 0, .character = 0 },
+        .end = lsp.offsets.indexToPosition(
+            fixture_text,
+            fixture_text.len,
+            offset_encoding,
+        ),
     };
 
     try transport.transport.writeRequest(
@@ -275,7 +300,7 @@ pub fn main(init: std.process.Init) Error!void {
         allocator,
         .{ .number = 9 },
         "textDocument/completion",
-        lsp.ParamsType("textDocument/completion"),
+        ParamsType("textDocument/completion"),
         .{
             .textDocument = .{ .uri = fixture_uri },
             .position = pik_member_position,
@@ -289,7 +314,7 @@ pub fn main(init: std.process.Init) Error!void {
         allocator,
         .{ .number = 10 },
         "textDocument/signatureHelp",
-        lsp.ParamsType("textDocument/signatureHelp"),
+        ParamsType("textDocument/signatureHelp"),
         .{
             .textDocument = .{ .uri = fixture_uri },
             .position = pik_init_call_position,
@@ -303,7 +328,7 @@ pub fn main(init: std.process.Init) Error!void {
         allocator,
         .{ .number = 11 },
         "textDocument/declaration",
-        lsp.ParamsType("textDocument/declaration"),
+        ParamsType("textDocument/declaration"),
         .{
             .textDocument = .{ .uri = fixture_uri },
             .position = pik_init_position,
@@ -317,7 +342,7 @@ pub fn main(init: std.process.Init) Error!void {
         allocator,
         .{ .number = 12 },
         "textDocument/definition",
-        lsp.ParamsType("textDocument/definition"),
+        ParamsType("textDocument/definition"),
         .{
             .textDocument = .{ .uri = fixture_uri },
             .position = pik_init_position,
@@ -331,7 +356,7 @@ pub fn main(init: std.process.Init) Error!void {
         allocator,
         .{ .number = 13 },
         "textDocument/references",
-        lsp.ParamsType("textDocument/references"),
+        ParamsType("textDocument/references"),
         .{
             .textDocument = .{ .uri = fixture_uri },
             .position = pik_init_position,
@@ -346,7 +371,7 @@ pub fn main(init: std.process.Init) Error!void {
         allocator,
         .{ .number = 14 },
         "textDocument/documentHighlight",
-        lsp.ParamsType("textDocument/documentHighlight"),
+        ParamsType("textDocument/documentHighlight"),
         .{
             .textDocument = .{ .uri = fixture_uri },
             .position = pik_init_position,
@@ -360,7 +385,7 @@ pub fn main(init: std.process.Init) Error!void {
         allocator,
         .{ .number = 15 },
         "textDocument/inlayHint",
-        lsp.ParamsType("textDocument/inlayHint"),
+        ParamsType("textDocument/inlayHint"),
         .{
             .textDocument = .{ .uri = fixture_uri },
             .range = full_range,
@@ -374,7 +399,7 @@ pub fn main(init: std.process.Init) Error!void {
         allocator,
         .{ .number = 16 },
         "textDocument/semanticTokens/full",
-        lsp.ParamsType("textDocument/semanticTokens/full"),
+        ParamsType("textDocument/semanticTokens/full"),
         .{
             .textDocument = .{ .uri = fixture_uri },
         },
@@ -387,7 +412,7 @@ pub fn main(init: std.process.Init) Error!void {
         allocator,
         .{ .number = 17 },
         "textDocument/semanticTokens/range",
-        lsp.ParamsType("textDocument/semanticTokens/range"),
+        ParamsType("textDocument/semanticTokens/range"),
         .{
             .textDocument = .{ .uri = fixture_uri },
             .range = full_range,
@@ -401,7 +426,7 @@ pub fn main(init: std.process.Init) Error!void {
         allocator,
         .{ .number = 18 },
         "textDocument/semanticTokens/full/delta",
-        lsp.ParamsType("textDocument/semanticTokens/full/delta"),
+        ParamsType("textDocument/semanticTokens/full/delta"),
         .{
             .textDocument = .{ .uri = fixture_uri },
             .previousResultId = "smoke-missing-previous-result",
@@ -415,7 +440,7 @@ pub fn main(init: std.process.Init) Error!void {
         allocator,
         .{ .number = 19 },
         "textDocument/rename",
-        lsp.ParamsType("textDocument/rename"),
+        ParamsType("textDocument/rename"),
         .{
             .textDocument = .{ .uri = fixture_uri },
             .position = pik_init_position,
@@ -426,7 +451,7 @@ pub fn main(init: std.process.Init) Error!void {
     try expectSuccessfulResponse(init.io, allocator, &transport.transport, 19);
 
     const slash_grammar_position = try positionOfText(fixture_text, "STAR SLASH PERCENT");
-    const slash_terminal_position = lsp.types.flat.Position{
+    const slash_terminal_position = Position{
         .line = slash_grammar_position.line,
         .character = slash_grammar_position.character + @as(u32, "STAR ".len),
     };
@@ -435,7 +460,7 @@ pub fn main(init: std.process.Init) Error!void {
         allocator,
         .{ .number = 20 },
         "textDocument/references",
-        lsp.ParamsType("textDocument/references"),
+        ParamsType("textDocument/references"),
         .{
             .textDocument = .{ .uri = fixture_uri },
             .position = slash_terminal_position,
@@ -444,7 +469,11 @@ pub fn main(init: std.process.Init) Error!void {
         .{ .emit_null_optional_fields = false },
     );
     const slash_code_index = try byteIndexOf(fixture_text, "TokenKind.SLASH");
-    var slash_code_position = try positionOfTextAfter(fixture_text, slash_code_index, "SLASH");
+    var slash_code_position = try positionOfTextAfter(
+        fixture_text,
+        slash_code_index,
+        "SLASH",
+    );
     slash_code_position.line += overlap_edits.len;
     try expectTerminalReferencesResponse(
         init.io,
@@ -460,7 +489,7 @@ pub fn main(init: std.process.Init) Error!void {
         allocator,
         .{ .number = 21 },
         "textDocument/references",
-        lsp.ParamsType("textDocument/references"),
+        ParamsType("textDocument/references"),
         .{
             .textDocument = .{ .uri = fixture_uri },
             .position = slash_code_position,
@@ -482,10 +511,14 @@ pub fn main(init: std.process.Init) Error!void {
         allocator,
         .{ .number = 22 },
         "textDocument/typeDefinition",
-        lsp.ParamsType("textDocument/typeDefinition"),
+        ParamsType("textDocument/typeDefinition"),
         .{
             .textDocument = .{ .uri = fixture_uri },
-            .position = try positionOfTextAfter(fixture_text, document_rule_index + "document ::= ".len, "statement_list"),
+            .position = try positionOfTextAfter(
+                fixture_text,
+                document_rule_index + "document ::= ".len,
+                "statement_list",
+            ),
         },
         .{ .emit_null_optional_fields = false },
     );
@@ -508,7 +541,7 @@ pub fn main(init: std.process.Init) Error!void {
         allocator,
         .{ .number = 23 },
         "textDocument/typeDefinition",
-        lsp.ParamsType("textDocument/typeDefinition"),
+        ParamsType("textDocument/typeDefinition"),
         .{
             .textDocument = .{ .uri = fixture_uri },
             .position = pik_parameter_position,
@@ -534,14 +567,20 @@ pub fn main(init: std.process.Init) Error!void {
         return error_set.MissingBuildFileWatcherRegistration;
     }
 
-    try formattingRoundTrip(init.io, allocator, &transport.transport, fixture_uri, fixture_text);
+    try formattingRoundTrip(
+        init.io,
+        allocator,
+        &transport.transport,
+        fixture_uri,
+        fixture_text,
+    );
     try typedHoverRoundTrip(init.io, allocator, &transport.transport, fixture_uri);
 
     try transport.transport.writeNotification(
         init.io,
         allocator,
         "textDocument/didClose",
-        lsp.ParamsType("textDocument/didClose"),
+        ParamsType("textDocument/didClose"),
         .{
             .textDocument = .{ .uri = fixture_uri },
         },
@@ -553,7 +592,7 @@ pub fn main(init: std.process.Init) Error!void {
         allocator,
         .{ .number = 2 },
         "shutdown",
-        lsp.ParamsType("shutdown"),
+        ParamsType("shutdown"),
         {},
         .{ .emit_null_optional_fields = false },
     );
@@ -563,7 +602,7 @@ pub fn main(init: std.process.Init) Error!void {
         init.io,
         allocator,
         "exit",
-        lsp.ParamsType("exit"),
+        ParamsType("exit"),
         {},
         .{ .emit_null_optional_fields = false },
     );
@@ -579,13 +618,13 @@ pub fn main(init: std.process.Init) Error!void {
 
 fn expectInitializeResponse(
     io: std.Io,
-    allocator: std.mem.Allocator,
-    transport: *lsp.Transport,
+    allocator: Allocator,
+    transport: *Transport,
 ) Error!void {
     const json_message = try readResponseJsonMessage(io, allocator, transport, 1);
     defer allocator.free(json_message);
 
-    const parsed = try std.json.parseFromSlice(lsp.JsonRPCMessage, allocator, json_message, .{
+    const parsed = try std.json.parseFromSlice(JsonRPCMessage, allocator, json_message, .{
         .ignore_unknown_fields = true,
     });
     defer parsed.deinit();
@@ -596,19 +635,24 @@ fn expectInitializeResponse(
                 return error_set.UnexpectedResponse;
             }
             switch (response.result_or_error) {
-                .result => |maybe_result| break :blk maybe_result orelse return error_set.MissingResult,
+                .result => |maybe_result| break :blk maybe_result orelse
+                    return error_set.MissingResult,
                 .@"error" => return error_set.UnexpectedResponse,
             }
         },
         else => return error_set.UnexpectedResponse,
     };
 
-    const result = try std.json.parseFromValue(lsp.types.flat.InitializeResult, allocator, initialize_result, .{
-        .ignore_unknown_fields = true,
-    });
+    const result =
+        try std.json.parseFromValue(InitializeResult, allocator, initialize_result, .{
+            .ignore_unknown_fields = true,
+        });
     defer result.deinit();
 
-    try expectEqual(lsp.types.flat.PositionEncodingKind.@"utf-8", result.value.capabilities.positionEncoding.?);
+    try expectEqual(
+        PositionEncodingKind.@"utf-8",
+        result.value.capabilities.positionEncoding.?,
+    );
     try expectEqual(true, result.value.capabilities.documentFormattingProvider.?.bool);
 
     var stdout_buffer: [4096]u8 = undefined;
@@ -624,15 +668,15 @@ fn expectInitializeResponse(
 
 fn expectHoverResponse(
     io: std.Io,
-    allocator: std.mem.Allocator,
-    transport: *lsp.Transport,
+    allocator: Allocator,
+    transport: *Transport,
     id: i64,
     expected: []const u8,
 ) Error!void {
     const json_message = try readResponseJsonMessage(io, allocator, transport, id);
     defer allocator.free(json_message);
 
-    const parsed = try std.json.parseFromSlice(lsp.JsonRPCMessage, allocator, json_message, .{
+    const parsed = try std.json.parseFromSlice(JsonRPCMessage, allocator, json_message, .{
         .ignore_unknown_fields = true,
     });
     defer parsed.deinit();
@@ -643,21 +687,22 @@ fn expectHoverResponse(
                 return error_set.UnexpectedResponse;
             }
             switch (response.result_or_error) {
-                .result => |maybe_result| break :blk maybe_result orelse return error_set.MissingResult,
+                .result => |maybe_result| break :blk maybe_result orelse
+                    return error_set.MissingResult,
                 .@"error" => return error_set.UnexpectedResponse,
             }
         },
         else => return error_set.UnexpectedResponse,
     };
 
-    const hover = try std.json.parseFromValue(lsp.types.Hover, allocator, hover_value, .{
+    const hover = try std.json.parseFromValue(Hover, allocator, hover_value, .{
         .ignore_unknown_fields = true,
     });
     defer hover.deinit();
 
     switch (hover.value.contents) {
         .markup_content => |content| {
-            try expectEqual(lsp.types.MarkupKind.markdown, content.kind);
+            try expectEqual(MarkupKind.markdown, content.kind);
             try expectEqualStrings(expected, content.value);
         },
         else => return error_set.UnexpectedResponse,
@@ -666,14 +711,14 @@ fn expectHoverResponse(
 
 fn expectDefinitionResponse(
     io: std.Io,
-    allocator: std.mem.Allocator,
-    transport: *lsp.Transport,
+    allocator: Allocator,
+    transport: *Transport,
     fixture_uri: []const u8,
 ) Error!void {
     const json_message = try readResponseJsonMessage(io, allocator, transport, 4);
     defer allocator.free(json_message);
 
-    const parsed = try std.json.parseFromSlice(lsp.JsonRPCMessage, allocator, json_message, .{
+    const parsed = try std.json.parseFromSlice(JsonRPCMessage, allocator, json_message, .{
         .ignore_unknown_fields = true,
     });
     defer parsed.deinit();
@@ -684,7 +729,8 @@ fn expectDefinitionResponse(
                 return error_set.UnexpectedResponse;
             }
             switch (response.result_or_error) {
-                .result => |maybe_result| break :blk maybe_result orelse return error_set.MissingResult,
+                .result => |maybe_result| break :blk maybe_result orelse
+                    return error_set.MissingResult,
                 .@"error" => return error_set.UnexpectedResponse,
             }
         },
@@ -692,7 +738,7 @@ fn expectDefinitionResponse(
     };
 
     const definition = try std.json.parseFromValue(
-        lsp.ResultType("textDocument/definition"),
+        ResultType("textDocument/definition"),
         allocator,
         definition_value,
         .{ .ignore_unknown_fields = true },
@@ -714,8 +760,8 @@ fn expectDefinitionResponse(
 
 fn expectTypeDefinitionResponse(
     io: std.Io,
-    allocator: std.mem.Allocator,
-    transport: *lsp.Transport,
+    allocator: Allocator,
+    transport: *Transport,
     id: i64,
     fixture_uri: []const u8,
     expected_line: u32,
@@ -723,7 +769,7 @@ fn expectTypeDefinitionResponse(
     const json_message = try readResponseJsonMessage(io, allocator, transport, id);
     defer allocator.free(json_message);
 
-    const parsed = try std.json.parseFromSlice(lsp.JsonRPCMessage, allocator, json_message, .{
+    const parsed = try std.json.parseFromSlice(JsonRPCMessage, allocator, json_message, .{
         .ignore_unknown_fields = true,
     });
     defer parsed.deinit();
@@ -734,7 +780,8 @@ fn expectTypeDefinitionResponse(
                 return error_set.UnexpectedResponse;
             }
             switch (response.result_or_error) {
-                .result => |maybe_result| break :blk maybe_result orelse return error_set.MissingResult,
+                .result => |maybe_result| break :blk maybe_result orelse
+                    return error_set.MissingResult,
                 .@"error" => return error_set.UnexpectedResponse,
             }
         },
@@ -742,7 +789,7 @@ fn expectTypeDefinitionResponse(
     };
 
     const definition = try std.json.parseFromValue(
-        lsp.ResultType("textDocument/typeDefinition"),
+        ResultType("textDocument/typeDefinition"),
         allocator,
         definition_value,
         .{ .ignore_unknown_fields = true },
@@ -764,14 +811,14 @@ fn expectTypeDefinitionResponse(
 
 fn expectNullResponse(
     io: std.Io,
-    allocator: std.mem.Allocator,
-    transport: *lsp.Transport,
+    allocator: Allocator,
+    transport: *Transport,
     id: i64,
 ) Error!void {
     const json_message = try readResponseJsonMessage(io, allocator, transport, id);
     defer allocator.free(json_message);
 
-    const parsed = try std.json.parseFromSlice(lsp.JsonRPCMessage, allocator, json_message, .{
+    const parsed = try std.json.parseFromSlice(JsonRPCMessage, allocator, json_message, .{
         .ignore_unknown_fields = true,
     });
     defer parsed.deinit();
@@ -796,14 +843,14 @@ fn expectNullResponse(
 
 fn expectAnyResponse(
     io: std.Io,
-    allocator: std.mem.Allocator,
-    transport: *lsp.Transport,
+    allocator: Allocator,
+    transport: *Transport,
     id: i64,
 ) Error!void {
     const json_message = try readResponseJsonMessage(io, allocator, transport, id);
     defer allocator.free(json_message);
 
-    const parsed = try std.json.parseFromSlice(lsp.JsonRPCMessage, allocator, json_message, .{
+    const parsed = try std.json.parseFromSlice(JsonRPCMessage, allocator, json_message, .{
         .ignore_unknown_fields = true,
     });
     defer parsed.deinit();
@@ -821,14 +868,14 @@ fn expectAnyResponse(
 
 fn expectSuccessfulResponse(
     io: std.Io,
-    allocator: std.mem.Allocator,
-    transport: *lsp.Transport,
+    allocator: Allocator,
+    transport: *Transport,
     id: i64,
 ) Error!void {
     const json_message = try readResponseJsonMessage(io, allocator, transport, id);
     defer allocator.free(json_message);
 
-    const parsed = try std.json.parseFromSlice(lsp.JsonRPCMessage, allocator, json_message, .{
+    const parsed = try std.json.parseFromSlice(JsonRPCMessage, allocator, json_message, .{
         .ignore_unknown_fields = true,
     });
     defer parsed.deinit();
@@ -849,8 +896,8 @@ fn expectSuccessfulResponse(
 
 fn typedHoverRoundTrip(
     io: std.Io,
-    allocator: std.mem.Allocator,
-    transport: *lsp.Transport,
+    allocator: Allocator,
+    transport: *Transport,
     fixture_uri: []const u8,
 ) Error!void {
     const uri = try std.fmt.allocPrint(allocator, "{s}.hover.zy", .{fixture_uri});
@@ -864,9 +911,23 @@ fn typedHoverRoundTrip(
         \\fallback(F) ::= . { F = 1; }
         \\%impl @value(A; N, F) { A = @intCast(N + F); }
     ;
-    try transport.writeNotification(io, allocator, "textDocument/didOpen", lsp.ParamsType("textDocument/didOpen"), .{
-        .textDocument = .{ .uri = uri, .languageId = .{ .custom_value = "zitron" }, .version = 1, .text = source },
-    }, .{ .emit_null_optional_fields = false });
+    try transport.writeNotification(
+        io,
+        allocator,
+        "textDocument/didOpen",
+        ParamsType("textDocument/didOpen"),
+        .{
+            .textDocument = .{
+                .uri = uri,
+                .languageId = .{
+                    .custom_value = "zitron",
+                },
+                .version = 1,
+                .text = source,
+            },
+        },
+        .{ .emit_null_optional_fields = false },
+    );
     const cases = .{
         .{ "expr(A)", "A", "A: i32" },
         .{ "@value(A;", "@value", "@value(A: i32; N: u8, F: i64)" },
@@ -878,39 +939,94 @@ fn typedHoverRoundTrip(
         .{ "{ F =", "F", "F: i64" },
     };
     inline for (cases, 26..) |case, id| {
-        try transport.writeRequest(io, allocator, .{ .number = id }, "textDocument/hover", lsp.ParamsType("textDocument/hover"), .{
-            .textDocument = .{ .uri = uri },
-            .position = try positionOfTextAfter(source, try byteIndexOf(source, case[0]), case[1]),
-        }, .{ .emit_null_optional_fields = false });
-        try expectHoverResponse(io, allocator, transport, id, "```zig\n" ++ case[2] ++ "\n```");
+        try transport.writeRequest(
+            io,
+            allocator,
+            .{ .number = id },
+            "textDocument/hover",
+            ParamsType("textDocument/hover"),
+            .{
+                .textDocument = .{ .uri = uri },
+                .position = try positionOfTextAfter(
+                    source,
+                    try byteIndexOf(source, case[0]),
+                    case[1],
+                ),
+            },
+            .{ .emit_null_optional_fields = false },
+        );
+        try expectHoverResponse(
+            io,
+            allocator,
+            transport,
+            id,
+            "```zig\n" ++ case[2] ++ "\n```",
+        );
     }
-    try transport.writeNotification(io, allocator, "textDocument/didClose", lsp.ParamsType("textDocument/didClose"), .{
-        .textDocument = .{ .uri = uri },
-    }, .{ .emit_null_optional_fields = false });
+    try transport.writeNotification(
+        io,
+        allocator,
+        "textDocument/didClose",
+        ParamsType("textDocument/didClose"),
+        .{
+            .textDocument = .{ .uri = uri },
+        },
+        .{ .emit_null_optional_fields = false },
+    );
 }
 
 fn formattingRoundTrip(
     io: std.Io,
-    allocator: std.mem.Allocator,
-    transport: *lsp.Transport,
+    allocator: Allocator,
+    transport: *Transport,
     uri: []const u8,
     source: []const u8,
 ) Error!void {
     var current = try allocator.dupe(u8, source);
     defer allocator.free(current);
     for (0..2) |pass| {
-        try transport.writeNotification(io, allocator, "textDocument/didChange", lsp.ParamsType("textDocument/didChange"), .{
-            .textDocument = .{ .uri = uri, .version = @intCast(100 + pass) },
-            .contentChanges = &.{.{ .text_document_content_change_whole_document = .{ .text = current } }},
-        }, .{ .emit_null_optional_fields = false });
+        try transport.writeNotification(
+            io,
+            allocator,
+            "textDocument/didChange",
+            ParamsType("textDocument/didChange"),
+            .{
+                .textDocument = .{ .uri = uri, .version = @intCast(100 + pass) },
+                .contentChanges = &.{
+                    .{
+                        .text_document_content_change_whole_document = .{
+                            .text = current,
+                        },
+                    },
+                },
+            },
+            .{ .emit_null_optional_fields = false },
+        );
         const id: i64 = @intCast(24 + pass);
-        try transport.writeRequest(io, allocator, .{ .number = id }, "textDocument/formatting", lsp.ParamsType("textDocument/formatting"), .{
-            .textDocument = .{ .uri = uri },
-            .options = .{ .tabSize = 4, .insertSpaces = true },
-        }, .{ .emit_null_optional_fields = false });
+        try transport.writeRequest(
+            io,
+            allocator,
+            .{ .number = id },
+            "textDocument/formatting",
+            ParamsType(
+                "textDocument/formatting",
+            ),
+            .{
+                .textDocument = .{ .uri = uri },
+                .options = .{ .tabSize = 4, .insertSpaces = true },
+            },
+            .{ .emit_null_optional_fields = false },
+        );
         const message = try readResponseJsonMessage(io, allocator, transport, id);
         defer allocator.free(message);
-        const parsed = try std.json.parseFromSlice(lsp.JsonRPCMessage, allocator, message, .{ .ignore_unknown_fields = true });
+        const parsed = try std.json.parseFromSlice(
+            JsonRPCMessage,
+            allocator,
+            message,
+            .{
+                .ignore_unknown_fields = true,
+            },
+        );
         defer parsed.deinit();
         const value = switch (parsed.value) {
             .response => |response| switch (response.result_or_error) {
@@ -919,11 +1035,25 @@ fn formattingRoundTrip(
             },
             else => return error_set.UnexpectedResponse,
         };
-        const edits = try std.json.parseFromValue([]lsp.types.flat.TextEdit, allocator, value, .{ .ignore_unknown_fields = true });
+        const edits = try std.json.parseFromValue(
+            []TextEdit,
+            allocator,
+            value,
+            .{
+                .ignore_unknown_fields = true,
+            },
+        );
         defer edits.deinit();
         if (pass == 0) {
             try expectEqual(@as(usize, 1), edits.value.len);
-            try std.testing.expectEqualStrings(current, lsp.offsets.rangeToSlice(current, edits.value[0].range, .@"utf-8"));
+            try std.testing.expectEqualStrings(
+                current,
+                lsp.offsets.rangeToSlice(
+                    current,
+                    edits.value[0].range,
+                    .@"utf-8",
+                ),
+            );
             const replacement = try allocator.dupe(u8, edits.value[0].newText);
             allocator.free(current);
             current = replacement;
@@ -933,14 +1063,14 @@ fn formattingRoundTrip(
 
 fn expectReferencesResponse(
     io: std.Io,
-    allocator: std.mem.Allocator,
-    transport: *lsp.Transport,
+    allocator: Allocator,
+    transport: *Transport,
     fixture_uri: []const u8,
 ) Error!void {
     const json_message = try readResponseJsonMessage(io, allocator, transport, 6);
     defer allocator.free(json_message);
 
-    const parsed = try std.json.parseFromSlice(lsp.JsonRPCMessage, allocator, json_message, .{
+    const parsed = try std.json.parseFromSlice(JsonRPCMessage, allocator, json_message, .{
         .ignore_unknown_fields = true,
     });
     defer parsed.deinit();
@@ -951,7 +1081,8 @@ fn expectReferencesResponse(
                 return error_set.UnexpectedResponse;
             }
             switch (response.result_or_error) {
-                .result => |maybe_result| break :blk maybe_result orelse return error_set.MissingResult,
+                .result => |maybe_result| break :blk maybe_result orelse
+                    return error_set.MissingResult,
                 .@"error" => return error_set.UnexpectedResponse,
             }
         },
@@ -959,7 +1090,7 @@ fn expectReferencesResponse(
     };
 
     const references = try std.json.parseFromValue(
-        lsp.ResultType("textDocument/references"),
+        ResultType("textDocument/references"),
         allocator,
         references_value,
         .{ .ignore_unknown_fields = true },
@@ -975,16 +1106,21 @@ fn expectReferencesResponse(
 
 fn expectTerminalReferencesResponse(
     io: std.Io,
-    allocator: std.mem.Allocator,
-    transport: *lsp.Transport,
+    allocator: Allocator,
+    transport: *Transport,
     request_id: i64,
     fixture_uri: []const u8,
-    expected_position: lsp.types.Position,
+    expected_position: LspPosition,
 ) Error!void {
-    const json_message = try readResponseJsonMessage(io, allocator, transport, request_id);
+    const json_message = try readResponseJsonMessage(
+        io,
+        allocator,
+        transport,
+        request_id,
+    );
     defer allocator.free(json_message);
 
-    const parsed = try std.json.parseFromSlice(lsp.JsonRPCMessage, allocator, json_message, .{
+    const parsed = try std.json.parseFromSlice(JsonRPCMessage, allocator, json_message, .{
         .ignore_unknown_fields = true,
     });
     defer parsed.deinit();
@@ -995,7 +1131,8 @@ fn expectTerminalReferencesResponse(
                 return error_set.UnexpectedResponse;
             }
             switch (response.result_or_error) {
-                .result => |maybe_result| break :blk maybe_result orelse return error_set.MissingResult,
+                .result => |maybe_result| break :blk maybe_result orelse
+                    return error_set.MissingResult,
                 .@"error" => return error_set.UnexpectedResponse,
             }
         },
@@ -1003,7 +1140,7 @@ fn expectTerminalReferencesResponse(
     };
 
     const references = try std.json.parseFromValue(
-        lsp.ResultType("textDocument/references"),
+        ResultType("textDocument/references"),
         allocator,
         references_value,
         .{ .ignore_unknown_fields = true },
@@ -1014,20 +1151,23 @@ fn expectTerminalReferencesResponse(
     var found_expected_position = false;
     for (resolved) |location| {
         try expectEqualStrings(fixture_uri, location.uri);
-        found_expected_position = found_expected_position or std.meta.eql(location.range.start, expected_position);
+        found_expected_position = found_expected_position or std.meta.eql(
+            location.range.start,
+            expected_position,
+        );
     }
     try expect(found_expected_position);
 }
 
 fn expectCompletionResponse(
     io: std.Io,
-    allocator: std.mem.Allocator,
-    transport: *lsp.Transport,
+    allocator: Allocator,
+    transport: *Transport,
 ) Error!void {
     const json_message = try readResponseJsonMessage(io, allocator, transport, 7);
     defer allocator.free(json_message);
 
-    const parsed = try std.json.parseFromSlice(lsp.JsonRPCMessage, allocator, json_message, .{
+    const parsed = try std.json.parseFromSlice(JsonRPCMessage, allocator, json_message, .{
         .ignore_unknown_fields = true,
     });
     defer parsed.deinit();
@@ -1038,7 +1178,8 @@ fn expectCompletionResponse(
                 return error_set.UnexpectedResponse;
             }
             switch (response.result_or_error) {
-                .result => |maybe_result| break :blk maybe_result orelse return error_set.MissingResult,
+                .result => |maybe_result| break :blk maybe_result orelse
+                    return error_set.MissingResult,
                 .@"error" => return error_set.UnexpectedResponse,
             }
         },
@@ -1046,7 +1187,7 @@ fn expectCompletionResponse(
     };
 
     const completion = try std.json.parseFromValue(
-        lsp.ResultType("textDocument/completion"),
+        ResultType("textDocument/completion"),
         allocator,
         completion_value,
         .{ .ignore_unknown_fields = true },
@@ -1067,13 +1208,13 @@ fn expectCompletionResponse(
 
 fn expectDocumentSymbolsResponse(
     io: std.Io,
-    allocator: std.mem.Allocator,
-    transport: *lsp.Transport,
+    allocator: Allocator,
+    transport: *Transport,
 ) Error!void {
     const json_message = try readResponseJsonMessage(io, allocator, transport, 8);
     defer allocator.free(json_message);
 
-    const parsed = try std.json.parseFromSlice(lsp.JsonRPCMessage, allocator, json_message, .{
+    const parsed = try std.json.parseFromSlice(JsonRPCMessage, allocator, json_message, .{
         .ignore_unknown_fields = true,
     });
     defer parsed.deinit();
@@ -1084,7 +1225,8 @@ fn expectDocumentSymbolsResponse(
                 return error_set.UnexpectedResponse;
             }
             switch (response.result_or_error) {
-                .result => |maybe_result| break :blk maybe_result orelse return error_set.MissingResult,
+                .result => |maybe_result| break :blk maybe_result orelse
+                    return error_set.MissingResult,
                 .@"error" => return error_set.UnexpectedResponse,
             }
         },
@@ -1092,7 +1234,7 @@ fn expectDocumentSymbolsResponse(
     };
 
     const symbols_result = try std.json.parseFromValue(
-        lsp.ResultType("textDocument/documentSymbol"),
+        ResultType("textDocument/documentSymbol"),
         allocator,
         symbols_value,
         .{ .ignore_unknown_fields = true },
@@ -1111,13 +1253,13 @@ fn expectDocumentSymbolsResponse(
 
 fn expectShutdownResponse(
     io: std.Io,
-    allocator: std.mem.Allocator,
-    transport: *lsp.Transport,
+    allocator: Allocator,
+    transport: *Transport,
 ) Error!void {
     const json_message = try readResponseJsonMessage(io, allocator, transport, 2);
     defer allocator.free(json_message);
 
-    const parsed = try std.json.parseFromSlice(lsp.JsonRPCMessage, allocator, json_message, .{
+    const parsed = try std.json.parseFromSlice(JsonRPCMessage, allocator, json_message, .{
         .ignore_unknown_fields = true,
     });
     defer parsed.deinit();
@@ -1134,17 +1276,18 @@ fn expectShutdownResponse(
 
 fn readResponseJsonMessage(
     io: std.Io,
-    allocator: std.mem.Allocator,
-    transport: *lsp.Transport,
+    allocator: Allocator,
+    transport: *Transport,
     id: i64,
 ) Error![]u8 {
     while (true) {
         const json_message = try transport.readJsonMessage(io, allocator);
         errdefer allocator.free(json_message);
 
-        const parsed = try std.json.parseFromSlice(lsp.JsonRPCMessage, allocator, json_message, .{
-            .ignore_unknown_fields = true,
-        });
+        const parsed =
+            try std.json.parseFromSlice(JsonRPCMessage, allocator, json_message, .{
+                .ignore_unknown_fields = true,
+            });
         defer parsed.deinit();
 
         switch (parsed.value) {
@@ -1168,7 +1311,7 @@ fn readResponseJsonMessage(
     }
 }
 
-fn observeServerNotification(notification: lsp.JsonRPCMessage.Notification) Error!void {
+fn observeServerNotification(notification: JsonRPCMessage.Notification) Error!void {
     if (!std.mem.eql(u8, notification.method, "$/progress")) return;
     const params = notification.params orelse return error_set.UnexpectedResponse;
     const params_object = switch (params) {
@@ -1180,7 +1323,8 @@ fn observeServerNotification(notification: lsp.JsonRPCMessage.Notification) Erro
         .object => |object| object,
         else => return error_set.UnexpectedResponse,
     };
-    const kind = switch (value_object.get("kind") orelse return error_set.UnexpectedResponse) {
+    const kind = switch (value_object.get("kind") orelse
+        return error_set.UnexpectedResponse) {
         .string => |kind| kind,
         else => return error_set.UnexpectedResponse,
     };
@@ -1193,9 +1337,9 @@ fn observeServerNotification(notification: lsp.JsonRPCMessage.Notification) Erro
 
 fn answerServerRequest(
     io: std.Io,
-    allocator: std.mem.Allocator,
-    transport: *lsp.Transport,
-    request: lsp.JsonRPCMessage.Request,
+    allocator: Allocator,
+    transport: *Transport,
+    request: JsonRPCMessage.Request,
 ) Error!void {
     if (std.mem.eql(u8, request.method, "window/workDoneProgress/create")) {
         saw_work_done_progress_create = true;
@@ -1219,12 +1363,13 @@ fn answerServerRequest(
     );
 }
 
-fn observeBuildFileWatcherRegistration(params: ?std.json.Value) Error!void {
+fn observeBuildFileWatcherRegistration(params: ?Value) Error!void {
     const params_object = switch (params orelse return error_set.UnexpectedResponse) {
         .object => |object| object,
         else => return error_set.UnexpectedResponse,
     };
-    const registrations = switch (params_object.get("registrations") orelse return error_set.UnexpectedResponse) {
+    const registrations = switch (params_object.get("registrations") orelse
+        return error_set.UnexpectedResponse) {
         .array => |array| array,
         else => return error_set.UnexpectedResponse,
     };
@@ -1233,16 +1378,23 @@ fn observeBuildFileWatcherRegistration(params: ?std.json.Value) Error!void {
         .object => |object| object,
         else => return error_set.UnexpectedResponse,
     };
-    const method = switch (registration.get("method") orelse return error_set.UnexpectedResponse) {
+    const method = switch (registration.get("method") orelse
+        return error_set.UnexpectedResponse) {
         .string => |string| string,
         else => return error_set.UnexpectedResponse,
     };
-    if (!std.mem.eql(u8, method, "workspace/didChangeWatchedFiles")) return error_set.UnexpectedResponse;
-    const options = switch (registration.get("registerOptions") orelse return error_set.UnexpectedResponse) {
+    if (!std.mem.eql(
+        u8,
+        method,
+        "workspace/didChangeWatchedFiles",
+    )) return error_set.UnexpectedResponse;
+    const options = switch (registration.get("registerOptions") orelse
+        return error_set.UnexpectedResponse) {
         .object => |object| object,
         else => return error_set.UnexpectedResponse,
     };
-    const watchers = switch (options.get("watchers") orelse return error_set.UnexpectedResponse) {
+    const watchers = switch (options.get("watchers") orelse
+        return error_set.UnexpectedResponse) {
         .array => |array| array,
         else => return error_set.UnexpectedResponse,
     };
@@ -1251,7 +1403,8 @@ fn observeBuildFileWatcherRegistration(params: ?std.json.Value) Error!void {
         .object => |object| object,
         else => return error_set.UnexpectedResponse,
     };
-    const pattern = switch (watcher.get("globPattern") orelse return error_set.UnexpectedResponse) {
+    const pattern = switch (watcher.get("globPattern") orelse
+        return error_set.UnexpectedResponse) {
         .string => |string| string,
         else => return error_set.UnexpectedResponse,
     };
@@ -1259,13 +1412,18 @@ fn observeBuildFileWatcherRegistration(params: ?std.json.Value) Error!void {
         .integer => |integer| integer,
         else => return error_set.UnexpectedResponse,
     };
-    if (!std.mem.eql(u8, pattern, "**/build.zig") or kind != 2) return error_set.UnexpectedResponse;
+    if (!std.mem.eql(
+        u8,
+        pattern,
+        "**/build.zig",
+    ) or kind != 2) return error_set.UnexpectedResponse;
     saw_build_file_watcher_registration = true;
 }
 
-fn buildUriAlloc(allocator: std.mem.Allocator, fixture_uri: []const u8) Error![]u8 {
+fn buildUriAlloc(allocator: Allocator, fixture_uri: []const u8) Error![]u8 {
     const marker = "/samples/";
-    const index = std.mem.lastIndexOf(u8, fixture_uri, marker) orelse return error.NeedleNotFound;
+    const index = std.mem.lastIndexOf(u8, fixture_uri, marker) orelse
+        return error.NeedleNotFound;
     return try std.mem.concat(allocator, u8, &.{ fixture_uri[0..index], "/build.zig" });
 }
 
@@ -1273,33 +1431,58 @@ fn byteIndexOf(haystack: []const u8, needle: []const u8) error{NeedleNotFound}!u
     return std.mem.indexOf(u8, haystack, needle) orelse error.NeedleNotFound;
 }
 
-fn byteIndexOfAfter(haystack: []const u8, start_index: usize, needle: []const u8) error{NeedleNotFound}!usize {
-    const relative = std.mem.indexOf(u8, haystack[start_index..], needle) orelse return error.NeedleNotFound;
+fn byteIndexOfAfter(
+    haystack: []const u8,
+    start_index: usize,
+    needle: []const u8,
+) error{NeedleNotFound}!usize {
+    const relative = std.mem.indexOf(
+        u8,
+        haystack[start_index..],
+        needle,
+    ) orelse return error.NeedleNotFound;
     return start_index + relative;
 }
 
-fn fixtureUriAlloc(io: std.Io, allocator: std.mem.Allocator) (std.Io.Dir.RealPathFileAllocError || OOM)![]u8 {
-    const absolute_path = try std.Io.Dir.cwd().realPathFileAlloc(io, zitron.smokeFixturePath(), allocator);
+fn fixtureUriAlloc(
+    io: std.Io,
+    allocator: Allocator,
+) (std.Io.Dir.RealPathFileAllocError || OOM)![]u8 {
+    const absolute_path = try std.Io.Dir.cwd().realPathFileAlloc(
+        io,
+        zitron.smokeFixturePath(),
+        allocator,
+    );
     defer allocator.free(absolute_path);
     return std.mem.concat(allocator, u8, &.{ "file://", absolute_path });
 }
 
-fn positionOfText(haystack: []const u8, needle: []const u8) error{NeedleNotFound}!lsp.types.flat.Position {
+fn positionOfText(
+    haystack: []const u8,
+    needle: []const u8,
+) error{NeedleNotFound}!Position {
     const index = try byteIndexOf(haystack, needle);
     return lsp.offsets.indexToPosition(haystack, index, offset_encoding);
 }
 
-fn positionAfterText(haystack: []const u8, needle: []const u8) error{NeedleNotFound}!lsp.types.flat.Position {
+fn positionAfterText(
+    haystack: []const u8,
+    needle: []const u8,
+) error{NeedleNotFound}!Position {
     const index = try byteIndexOf(haystack, needle);
     return lsp.offsets.indexToPosition(haystack, index + needle.len, offset_encoding);
 }
 
-fn positionOfTextAfter(haystack: []const u8, start_index: usize, needle: []const u8) error{NeedleNotFound}!lsp.types.flat.Position {
+fn positionOfTextAfter(
+    haystack: []const u8,
+    start_index: usize,
+    needle: []const u8,
+) error{NeedleNotFound}!Position {
     const index = try byteIndexOfAfter(haystack, start_index, needle);
     return lsp.offsets.indexToPosition(haystack, index, offset_encoding);
 }
 
-fn hasCompletionLabel(items: []const lsp.types.flat.CompletionItem, label: []const u8) bool {
+fn hasCompletionLabel(items: []const CompletionItem, label: []const u8) bool {
     for (items) |item| {
         if (std.mem.eql(u8, item.label, label)) return true;
     }
@@ -1307,9 +1490,9 @@ fn hasCompletionLabel(items: []const lsp.types.flat.CompletionItem, label: []con
 }
 
 fn hasDocumentSymbol(
-    items: []const lsp.types.flat.DocumentSymbol,
+    items: []const DocumentSymbol,
     name: []const u8,
-    kind: lsp.types.flat.SymbolKind,
+    kind: SymbolKind,
 ) bool {
     for (items) |item| {
         if (std.mem.eql(u8, item.name, name) and item.kind == kind) return true;
@@ -1321,7 +1504,7 @@ fn hasDocumentSymbol(
 }
 
 const std = @import("std");
-const JsonParseError = std.json.ParseFromValueError || error{
+const JsonParseError = ParseFromValueError || error{
     BufferUnderrun,
     SyntaxError,
     UnexpectedEndOfInput,
@@ -1333,4 +1516,29 @@ const expectEqual = std.testing.expectEqual;
 const expectEqualStrings = std.testing.expectEqualStrings;
 const lsp = @import("lsp");
 const zitron = @import("zitron-ls");
-const offset_encoding: lsp.offsets.Encoding = .@"utf-8";
+const offset_encoding: Encoding = .@"utf-8";
+
+const FixtureError = zitron.FixtureError;
+const SpawnError = std.process.SpawnError;
+const Args = std.process.Args;
+const Child = std.process.Child;
+const Transport = lsp.Transport;
+const ParseFromValueError = std.json.ParseFromValueError;
+const Encoding = lsp.offsets.Encoding;
+const Init = std.process.Init;
+const ParamsType = lsp.ParamsType;
+const Range = lsp.types.flat.Range;
+const Position = lsp.types.flat.Position;
+const Allocator = std.mem.Allocator;
+const JsonRPCMessage = lsp.JsonRPCMessage;
+const InitializeResult = lsp.types.flat.InitializeResult;
+const PositionEncodingKind = lsp.types.flat.PositionEncodingKind;
+const Hover = lsp.types.Hover;
+const MarkupKind = lsp.types.MarkupKind;
+const ResultType = lsp.ResultType;
+const TextEdit = lsp.types.flat.TextEdit;
+const LspPosition = lsp.types.Position;
+const Value = std.json.Value;
+const CompletionItem = lsp.types.flat.CompletionItem;
+const DocumentSymbol = lsp.types.flat.DocumentSymbol;
+const SymbolKind = lsp.types.flat.SymbolKind;

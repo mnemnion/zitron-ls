@@ -6,7 +6,7 @@ const ZigMiddleware = @This();
 
 /// References translated from Zig, plus a named-enum identity resolved by ZLS hover.
 pub const ForwardReferencesResult = struct {
-    references: lsp.ResultType("textDocument/references"),
+    references: ResultType("textDocument/references"),
     enum_member: ?EnumMemberIdentity,
 };
 
@@ -17,19 +17,27 @@ pub const EnumMemberIdentity = struct {
     member_name: []const u8,
 };
 
+/// Terminal enum reference lookup, including unsupported requests.
 pub const TerminalEnumReferencesResult = union(enum) {
     unavailable,
     enum_member_missing,
-    references: lsp.ResultType("textDocument/references"),
+    references: ResultType("textDocument/references"),
 };
 
+/// Selects whether generated Zig document support is enabled.
 const Mode = union(enum) {
     disabled,
     enabled: *Middleware,
 };
 
-const DiagnosticsPublisher = *const fn (context: *anyopaque, zy_uri: []const u8, version: ?i32, diagnostics: []const types.Diagnostic) void;
+const DiagnosticsPublisher = *const fn (
+    context: *anyopaque,
+    zy_uri: []const u8,
+    version: ?i32,
+    diagnostics: []const Diagnostic,
+) void;
 
+/// Client features invalidated by a document refresh.
 pub const RefreshKind = enum {
     semantic_tokens,
     inlay_hints,
@@ -37,22 +45,24 @@ pub const RefreshKind = enum {
 
 const RefreshPublisher = *const fn (context: *anyopaque, kind: RefreshKind) void;
 
+/// Changed source range requiring semantic token refresh.
 const SemanticDirtyRange = struct {
-    previous: types.Range,
-    current: types.Range,
+    previous: Range,
+    current: Range,
 };
 
 const max_semantic_token_snapshots = 8;
 
+/// Synchronizes generated Zig documents and forwards ZLS requests.
 const Middleware = struct {
-    allocator: std.mem.Allocator,
+    allocator: Allocator,
     io: std.Io,
     diagnostics_context: ?*anyopaque,
     diagnostics_publisher: ?DiagnosticsPublisher,
     refresh_context: ?*anyopaque = null,
     refresh_publisher: ?RefreshPublisher = null,
     documents_mutex: std.Io.Mutex,
-    documents: std.StringHashMapUnmanaged(DocumentState),
+    documents: StringHashMapUnmanaged(DocumentState),
     zls_mutex: std.Io.Mutex,
     zls_update_buffer: [max_pending_zls_updates]ZlsChangeUpdate = undefined,
     zls_updates: std.Io.Queue(ZlsChangeUpdate) = undefined,
@@ -66,7 +76,7 @@ const Middleware = struct {
     zls_completion_triggers: []const []const u8,
     next_generation_id: usize,
     conflict_worker: ?std.Io.Future(void) = null,
-    conflict_queue: std.Deque([]u8) = .empty,
+    conflict_queue: Deque([]u8) = .empty,
     conflicts_changed: std.Io.Condition = .init,
 
     fn deinit(middleware: *Middleware) void {
@@ -99,17 +109,25 @@ const Middleware = struct {
         uri: []const u8,
         version: i32,
         zy_text: []const u8,
-        zy_root: ts.Node,
+        zy_root: Node,
     ) Error!void {
         const start = logStart(middleware.io);
-        log.debug("Zig sync <- uri={s} version={} zy_bytes={}", .{ uri, version, zy_text.len });
+        log.debug(
+            "Zig sync <- uri={s} version={} zy_bytes={}",
+            .{
+                uri,
+                version,
+                zy_text.len,
+            },
+        );
 
         const generation_id = blk: {
             middleware.documents_mutex.lockUncancelable(middleware.io);
             defer middleware.documents_mutex.unlock(middleware.io);
 
             const gop = try middleware.documents.getOrPut(middleware.allocator, uri);
-            const invalidated = gop.found_existing and gop.value_ptr.in_flight_version == version;
+            const invalidated = gop.found_existing and
+                gop.value_ptr.in_flight_version == version;
             if (!gop.found_existing) {
                 errdefer _ = middleware.documents.remove(uri);
                 gop.key_ptr.* = try middleware.allocator.dupe(u8, uri);
@@ -149,7 +167,12 @@ const Middleware = struct {
         var diagnostics_ns: i96 = 0;
         var code_map_ns: i96 = 0;
         var publish_ns: i96 = 0;
-        const z_out = runZitron(middleware.allocator, middleware.io, zy_path, zy_text) catch |err| {
+        const z_out = runZitron(
+            middleware.allocator,
+            middleware.io,
+            zy_path,
+            zy_text,
+        ) catch |err| {
             generation_ns = elapsedNs(middleware.io, generation_start);
             log.warn("Zitron generation failed for '{s}': {}", .{ zy_path, err });
             const generation_error = try middleware.allocator.dupe(u8, @errorName(err));
@@ -177,7 +200,9 @@ const Middleware = struct {
             const publish_start = logStart(middleware.io);
             try middleware.publishGeneration(uri, &generation, start);
             publish_ns = elapsedNs(middleware.io, publish_start);
-            log.debug("Zig sync phases uri={s} version={} generation_ns={} diagnostics_ns={} code_map_ns={} publish_ns={} elapsed_ns={}", .{
+            log.debug("Zig sync phases uri={s} version={} " ++
+                "generation_ns={} diagnostics_ns={} code_map_ns={} " ++
+                "publish_ns={} elapsed_ns={}", .{
                 uri,
                 version,
                 generation_ns,
@@ -192,9 +217,15 @@ const Middleware = struct {
         defer middleware.allocator.free(z_out.stderr);
 
         const diagnostics_start = logStart(middleware.io);
-        var grammar_diagnostics = try parseZitronDiagnostics(middleware.allocator, z_out.stderr);
+        var grammar_diagnostics = try parseZitronDiagnostics(
+            middleware.allocator,
+            z_out.stderr,
+        );
         diagnostics_ns = elapsedNs(middleware.io, diagnostics_start);
-        errdefer if (grammar_diagnostics.len != 0) freeStoredDiagnostics(middleware.allocator, grammar_diagnostics);
+        errdefer if (grammar_diagnostics.len != 0) freeStoredDiagnostics(
+            middleware.allocator,
+            grammar_diagnostics,
+        );
 
         var generation_error: ?[]u8 = null;
         errdefer if (generation_error) |message| middleware.allocator.free(message);
@@ -206,7 +237,10 @@ const Middleware = struct {
         errdefer if (code_map_needs_deinit) code_map.deinit(middleware.allocator);
 
         if (zitronOutputFailedWithoutStdout(z_out.term, z_out.stdout.len)) {
-            log.warn("Zitron generation exited unsuccessfully for '{s}': {s}", .{ zy_path, z_out.stderr });
+            log.warn(
+                "Zitron generation exited unsuccessfully for '{s}': {s}",
+                .{ zy_path, z_out.stderr },
+            );
             middleware.allocator.free(z_out.stdout);
             zig_text = try middleware.allocator.alloc(u8, 0);
             generation_error = try middleware.allocator.dupe(u8, z_out.stderr);
@@ -214,12 +248,14 @@ const Middleware = struct {
             zig_text = z_out.stdout;
             zig_text_needs_free = true;
             if (zitronTermFailed(z_out.term)) {
-                log.debug("Zitron generation exited with errors for '{s}' but produced stdout; publishing zig text: {s}", .{
+                log.debug("Zitron generation exited with errors for '{s}' " ++
+                    "but produced stdout; publishing zig text: {s}", .{
                     zy_path,
                     z_out.stderr,
                 });
             }
-            log.debug("Zig sync zig uri={s} zig_bytes={} stderr_bytes={} elapsed_ns={}", .{
+            log.debug("Zig sync zig uri={s} " ++
+                "zig_bytes={} stderr_bytes={} elapsed_ns={}", .{
                 uri,
                 zig_text.len,
                 z_out.stderr.len,
@@ -227,7 +263,13 @@ const Middleware = struct {
             });
             code_map = middleware.takeCodeMapSpare(uri, version);
             const code_map_start = logStart(middleware.io);
-            try code_map.update(middleware.allocator, zy_root, zy_text, zig_text, zy_path);
+            try code_map.update(
+                middleware.allocator,
+                zy_root,
+                zy_text,
+                zig_text,
+                zy_path,
+            );
             code_map_ns = elapsedNs(middleware.io, code_map_start);
             log.debug("Zig sync code-map uri={s} spans={}", .{ uri, code_map.len() });
         }
@@ -257,7 +299,9 @@ const Middleware = struct {
         const publish_start = logStart(middleware.io);
         try middleware.publishGeneration(uri, &generation, start);
         publish_ns = elapsedNs(middleware.io, publish_start);
-        log.debug("Zig sync phases uri={s} version={} generation_ns={} diagnostics_ns={} code_map_ns={} publish_ns={} elapsed_ns={}", .{
+        log.debug("Zig sync phases uri={s} version={} " ++
+            "generation_ns={} diagnostics_ns={} code_map_ns={} " ++
+            "publish_ns={} elapsed_ns={}", .{
             uri,
             version,
             generation_ns,
@@ -270,14 +314,17 @@ const Middleware = struct {
 
     fn didChangeWatchedFiles(
         middleware: *Middleware,
-        arena: std.mem.Allocator,
-        params: types.DidChangeWatchedFilesParams,
+        arena: Allocator,
+        params: DidChangeWatchedFilesParams,
     ) Error!void {
         try middleware.drainPendingZlsUpdates();
         middleware.zls_mutex.lockUncancelable(middleware.io);
         defer middleware.zls_mutex.unlock(middleware.io);
 
-        log.debug("ZLS library <- workspace/didChangeWatchedFiles changes={}", .{params.changes.len});
+        log.debug(
+            "ZLS library <- workspace/didChangeWatchedFiles changes={}",
+            .{params.changes.len},
+        );
         try middleware.zls_library.didChangeWatchedFiles(arena, params);
         try middleware.processCapturedZlsMessages();
     }
@@ -313,12 +360,24 @@ const Middleware = struct {
         if (state.opened) {
             if (state.currentGeneration()) |generation| {
                 middleware.syncLibraryCloseLocked(generation.zig_uri) catch |err| {
-                    log.warn("ZLS library didClose failed uri={s}: {}", .{ generation.zig_uri, err });
+                    log.warn(
+                        "ZLS library didClose failed uri={s}: {}",
+                        .{
+                            generation.zig_uri,
+                            err,
+                        },
+                    );
                 };
             }
         }
         state.deinit(middleware.allocator);
-        log.debug("Zig close -> uri={s} elapsed_ns={}", .{ uri, elapsedNs(middleware.io, start) });
+        log.debug(
+            "Zig close -> uri={s} elapsed_ns={}",
+            .{
+                uri,
+                elapsedNs(middleware.io, start),
+            },
+        );
     }
 
     fn publishGeneration(
@@ -344,13 +403,20 @@ const Middleware = struct {
             defer middleware.documents_mutex.unlock(middleware.io);
 
             const state = middleware.documents.getPtr(uri) orelse {
-                log.debug("Zig sync stale generation dropped uri={s} version={} reason=closed", .{ uri, generation.version });
+                log.debug(
+                    "Zig sync stale generation dropped uri={s} version={} reason=closed",
+                    .{
+                        uri,
+                        generation.version,
+                    },
+                );
                 generation.deinit(middleware.allocator);
                 generation.* = undefined;
                 return;
             };
             if (generation.version != state.latest_requested_version) {
-                log.debug("Zig sync stale generation dropped uri={s} version={} latest={}", .{
+                log.debug("Zig sync stale generation dropped " ++
+                    "uri={s} version={} latest={}", .{
                     uri,
                     generation.version,
                     state.latest_requested_version,
@@ -378,7 +444,10 @@ const Middleware = struct {
 
             if (state.current) |*old| {
                 if (send_to_zls) {
-                    try generation.code_map.reuseTranslatorsFrom(middleware.allocator, &old.code_map);
+                    try generation.code_map.reuseTranslatorsFrom(
+                        middleware.allocator,
+                        &old.code_map,
+                    );
                 }
                 state.code_map_spare.deinit(middleware.allocator);
                 state.code_map_spare = old.code_map;
@@ -388,7 +457,9 @@ const Middleware = struct {
             state.current = generation.*;
             state.in_flight_version = null;
             generation.* = undefined;
-            const doc = state.currentForVersion(state.latest_requested_version) orelse return error.MissingZigDocument;
+            const doc = state.currentForVersion(
+                state.latest_requested_version,
+            ) orelse return error.MissingZigDocument;
             middleware.publishDiagnosticsLocked(uri, doc.version) catch |err| {
                 log.warn("Diagnostic publication failed uri={s}: {}", .{ uri, err });
             };
@@ -414,7 +485,12 @@ const Middleware = struct {
         switch (notify_kind) {
             .none => {},
             .change => {
-                try middleware.launchZlsChangeUpdate(notify_uri, notify_version, notify_generation_id, notify_text);
+                try middleware.launchZlsChangeUpdate(
+                    notify_uri,
+                    notify_version,
+                    notify_generation_id,
+                    notify_text,
+                );
             },
             .open => {
                 try middleware.syncLibraryOpen(notify_uri, notify_version, notify_text);
@@ -422,7 +498,8 @@ const Middleware = struct {
         }
         const notify_ns = elapsedNs(middleware.io, notify_start);
 
-        log.debug("Zig sync -> uri={s} version={} opened={} zig_bytes={} spans={} elapsed_ns={}", .{
+        log.debug("Zig sync -> uri={s} version={} opened={} " ++
+            "zig_bytes={} spans={} elapsed_ns={}", .{
             uri,
             log_version,
             log_opened,
@@ -430,7 +507,9 @@ const Middleware = struct {
             log_span_count,
             elapsedNs(middleware.io, start),
         });
-        log.debug("Zig sync publish-phases uri={s} version={} kind={t} notified={} state_ns={} notify_ns={} elapsed_ns={}", .{
+        log.debug("Zig sync publish-phases uri={s} version={} " ++
+            "kind={t} notified={} " ++
+            "state_ns={} notify_ns={} elapsed_ns={}", .{
             uri,
             log_version,
             notify_kind,
@@ -441,17 +520,27 @@ const Middleware = struct {
         });
     }
 
-    fn sendDiagnosticsLocked(middleware: *Middleware, uri: []const u8, version: ?i32, diagnostics: []const types.Diagnostic) void {
+    fn sendDiagnosticsLocked(
+        middleware: *Middleware,
+        uri: []const u8,
+        version: ?i32,
+        diagnostics: []const Diagnostic,
+    ) void {
         const context = middleware.diagnostics_context orelse return;
         const publisher = middleware.diagnostics_publisher orelse return;
         publisher(context, uri, version, diagnostics);
     }
 
-    fn publishDiagnosticsLocked(middleware: *Middleware, uri: []const u8, version: i32) OOM!void {
+    fn publishDiagnosticsLocked(
+        middleware: *Middleware,
+        uri: []const u8,
+        version: i32,
+    ) OOM!void {
         const state = middleware.documents.getPtr(uri) orelse return;
-        if (state.in_flight_version != null or state.latest_requested_version != version) return;
+        if (state.in_flight_version != null or
+            state.latest_requested_version != version) return;
         const doc = state.currentForVersion(version) orelse return;
-        var diagnostics: std.ArrayList(types.Diagnostic) = .empty;
+        var diagnostics: ArrayList(Diagnostic) = .empty;
         defer diagnostics.deinit(middleware.allocator);
         try diagnostics.appendSlice(middleware.allocator, doc.grammar_diagnostics);
         try diagnostics.appendSlice(middleware.allocator, doc.conflict_diagnostics);
@@ -461,7 +550,11 @@ const Middleware = struct {
         middleware.sendDiagnosticsLocked(uri, version, diagnostics.items);
     }
 
-    fn queueConflictReportLocked(middleware: *Middleware, uri: []const u8, state: *DocumentState) OOM!void {
+    fn queueConflictReportLocked(
+        middleware: *Middleware,
+        uri: []const u8,
+        state: *DocumentState,
+    ) OOM!void {
         if (middleware.conflict_worker == null or state.conflict_queued) return;
         const owned_uri = try middleware.allocator.dupe(u8, uri);
         errdefer middleware.allocator.free(owned_uri);
@@ -470,32 +563,50 @@ const Middleware = struct {
         middleware.conflicts_changed.signal(middleware.io);
     }
 
-    fn takeConflictReport(middleware: *Middleware) (OOM || std.Io.Cancelable)!ConflictJob {
+    fn takeConflictReport(
+        middleware: *Middleware,
+    ) (OOM || std.Io.Cancelable)!ConflictJob {
         middleware.documents_mutex.lockUncancelable(middleware.io);
         defer middleware.documents_mutex.unlock(middleware.io);
         while (true) {
             const uri = middleware.conflict_queue.popFront() orelse {
-                try middleware.conflicts_changed.wait(middleware.io, &middleware.documents_mutex);
+                try middleware.conflicts_changed.wait(
+                    middleware.io,
+                    &middleware.documents_mutex,
+                );
                 continue;
             };
             defer middleware.allocator.free(uri);
             const state = middleware.documents.getPtr(uri) orelse continue;
             state.conflict_queued = false;
             if (state.in_flight_version != null) continue;
-            const doc = state.currentForVersion(state.latest_requested_version) orelse continue;
-            if (!hasConflictSummary(doc.grammar_diagnostics) or doc.conflict_attempted) continue;
+            const doc = state.currentForVersion(
+                state.latest_requested_version,
+            ) orelse continue;
+            if (!hasConflictSummary(doc.grammar_diagnostics) or
+                doc.conflict_attempted) continue;
             const job = try ConflictJob.init(middleware.allocator, doc);
             doc.conflict_attempted = true;
             return job;
         }
     }
 
-    fn finishConflictReport(middleware: *Middleware, job: ConflictJob, diagnostics: []types.Diagnostic) OOM!void {
+    fn finishConflictReport(
+        middleware: *Middleware,
+        job: ConflictJob,
+        diagnostics: []Diagnostic,
+    ) OOM!void {
         var owned = diagnostics;
         defer freeStoredDiagnostics(middleware.allocator, owned);
         middleware.documents_mutex.lockUncancelable(middleware.io);
         defer middleware.documents_mutex.unlock(middleware.io);
-        defer log.debug("Conflict report finished uri={s} generation={}", .{ job.uri, job.generation_id });
+        defer log.debug(
+            "Conflict report finished uri={s} generation={}",
+            .{
+                job.uri,
+                job.generation_id,
+            },
+        );
         const state = middleware.documents.getPtr(job.uri) orelse return;
         if (state.in_flight_version != null) return;
         const doc = state.currentForVersion(state.latest_requested_version) orelse return;
@@ -516,38 +627,68 @@ const Middleware = struct {
                 },
             };
             defer job.deinit(middleware.allocator);
-            log.debug("Conflict report started uri={s} generation={}", .{ job.uri, job.generation_id });
-            const output = runZitronMode(middleware.allocator, middleware.io, job.path, job.text, true) catch |err| switch (err) {
+            log.debug(
+                "Conflict report started uri={s} generation={}",
+                .{
+                    job.uri,
+                    job.generation_id,
+                },
+            );
+            const output = runZitronMode(
+                middleware.allocator,
+                middleware.io,
+                job.path,
+                job.text,
+                true,
+            ) catch |err| switch (err) {
                 error.Canceled => return,
                 else => {
-                    log.warn("Conflict explanation failed uri={s}: {}", .{ job.uri, err });
+                    log.warn(
+                        "Conflict explanation failed uri={s}: {}",
+                        .{ job.uri, err },
+                    );
                     continue;
                 },
             };
             defer middleware.allocator.free(output.stdout);
             defer middleware.allocator.free(output.stderr);
-            const diagnostics = parseConflictDiagnostics(middleware.allocator, output.stderr, job.path, job.text) catch |err| {
+            const diagnostics = parseConflictDiagnostics(
+                middleware.allocator,
+                output.stderr,
+                job.path,
+                job.text,
+            ) catch |err| {
                 log.warn("Conflict report parsing failed uri={s}: {}", .{ job.uri, err });
                 continue;
             };
             middleware.finishConflictReport(job, diagnostics) catch |err| {
-                log.warn("Conflict report publication failed uri={s}: {}", .{ job.uri, err });
+                log.warn(
+                    "Conflict report publication failed uri={s}: {}",
+                    .{ job.uri, err },
+                );
             };
         }
     }
 
     fn forwardHover(
         middleware: *Middleware,
-        arena: std.mem.Allocator,
+        arena: Allocator,
         zy_uri: []const u8,
-        params: types.HoverParams,
-    ) Error!?types.Hover {
+        params: HoverParams,
+    ) Error!?Hover {
         const start = logStart(middleware.io);
-        log.debug("Zig forward hover <- uri={s} zy_position={any}", .{ zy_uri, params.position });
+        log.debug(
+            "Zig forward hover <- uri={s} zy_position={any}",
+            .{
+                zy_uri,
+                params.position,
+            },
+        );
         const doc = try middleware.documentReady(zy_uri);
         const code_map = &doc.code_map;
         const span_index = code_map.zySpanIndexForPosition(params.position) orelse {
-            log.debug("Zig forward hover -> uri={s} result=null reason=unmapped_zy elapsed_ns={}", .{
+            log.debug("Zig forward hover -> uri={s} " ++
+                "result=null reason=unmapped_zy elapsed_ns={}", .{
                 zy_uri,
                 elapsedNs(middleware.io, start),
             });
@@ -565,24 +706,33 @@ const Middleware = struct {
 
         var mapped = params;
         mapped.textDocument = .{ .uri = doc.zig_uri };
-        mapped.position = (try translation_context.zyPositionToZig(params.position)) orelse {
-            log.debug("Zig forward hover -> uri={s} result=null reason=mutated_zy span={} elapsed_ns={}", .{
-                zy_uri,
-                span_index,
-                elapsedNs(middleware.io, start),
-            });
-            return null;
-        };
-        log.debug("Zig forward hover mapped uri={s} zig_uri={s} span={} zig_position={any}", .{
+        mapped.position =
+            (try translation_context.zyPositionToZig(params.position)) orelse {
+                log.debug("Zig forward hover -> uri={s} " ++
+                    "result=null reason=mutated_zy span={} elapsed_ns={}", .{
+                    zy_uri,
+                    span_index,
+                    elapsedNs(middleware.io, start),
+                });
+                return null;
+            };
+        log.debug("Zig forward hover mapped uri={s} zig_uri={s} " ++
+            "span={} zig_position={any}", .{
             zy_uri,
             doc.zig_uri,
             span_index,
             mapped.position,
         });
 
-        log.debug("Zig forward hover backend=library uri={s} zig_uri={s}", .{ zy_uri, doc.zig_uri });
+        log.debug(
+            "Zig forward hover backend=library uri={s} zig_uri={s}",
+            .{ zy_uri, doc.zig_uri },
+        );
         var result = try middleware.request(arena, "textDocument/hover", mapped);
-        if (result) |*hover_result| try translateHover(hover_result, &translation_context);
+        if (result) |*hover_result| try translateHover(
+            hover_result,
+            &translation_context,
+        );
         log.debug("Zig forward hover -> uri={s} null={} elapsed_ns={}", .{
             zy_uri,
             result == null,
@@ -610,12 +760,18 @@ const Middleware = struct {
         middleware.zls_mutex.lockUncancelable(middleware.io);
         defer middleware.zls_mutex.unlock(middleware.io);
 
-        log.debug("ZLS library <- textDocument/didOpen uri={s} version={} zig_bytes={}", .{
+        log.debug("ZLS library <- textDocument/didOpen " ++
+            "uri={s} version={} zig_bytes={}", .{
             zig_uri,
             version,
             zig_text.len,
         });
-        try middleware.zls_library.openDocument(middleware.allocator, zig_uri, version, zig_text);
+        try middleware.zls_library.openDocument(
+            middleware.allocator,
+            zig_uri,
+            version,
+            zig_text,
+        );
         try middleware.processCapturedZlsMessages();
     }
 
@@ -638,12 +794,18 @@ const Middleware = struct {
         middleware.zls_mutex.lockUncancelable(middleware.io);
         defer middleware.zls_mutex.unlock(middleware.io);
 
-        log.debug("ZLS library <- textDocument/didChange uri={s} version={} zig_bytes={}", .{
+        log.debug("ZLS library <- textDocument/didChange " ++
+            "uri={s} version={} zig_bytes={}", .{
             zig_uri,
             version,
             zig_text.len,
         });
-        try middleware.zls_library.replaceDocument(middleware.allocator, zig_uri, version, zig_text);
+        try middleware.zls_library.replaceDocument(
+            middleware.allocator,
+            zig_uri,
+            version,
+            zig_text,
+        );
         try middleware.processCapturedZlsMessages();
     }
 
@@ -687,26 +849,46 @@ const Middleware = struct {
         update.sequence = middleware.zls_updates_submitted;
         middleware.zls_updates_mutex.unlock(middleware.io);
 
-        middleware.zls_updates.putOneUncancelable(middleware.io, update) catch unreachable;
-        log.debug("ZLS update queued uri={s} version={} sequence={}", .{ zig_uri, version, update.sequence });
+        middleware.zls_updates.putOneUncancelable(
+            middleware.io,
+            update,
+        ) catch unreachable;
+        log.debug(
+            "ZLS update queued uri={s} version={} sequence={}",
+            .{
+                zig_uri,
+                version,
+                update.sequence,
+            },
+        );
     }
 
     fn runZlsUpdateWorker(middleware: *Middleware) void {
         var batch: [max_pending_zls_updates]ZlsChangeUpdate = undefined;
         while (true) {
-            batch[0] = middleware.zls_updates.getOneUncancelable(middleware.io) catch return;
-            const extra_count = middleware.zls_updates.getUncancelable(middleware.io, batch[1..], 0) catch 0;
+            batch[0] = middleware.zls_updates.getOneUncancelable(middleware.io) catch
+                return;
+            const extra_count = middleware.zls_updates.getUncancelable(
+                middleware.io,
+                batch[1..],
+                0,
+            ) catch 0;
             const batch_count = extra_count + 1;
 
             var index: usize = 0;
             while (index < batch_count) {
                 var update = batch[index];
                 index += 1;
-                while (index < batch_count and std.mem.eql(u8, update.zig_uri, batch[index].zig_uri)) : (index += 1) {
+                while (index < batch_count and std.mem.eql(
+                    u8,
+                    update.zig_uri,
+                    batch[index].zig_uri,
+                )) : (index += 1) {
                     const superseded = update.version;
                     update.deinit(middleware.allocator);
                     update = batch[index];
-                    log.debug("ZLS update coalesced uri={s} superseded_version={} selected_version={}", .{
+                    log.debug("ZLS update coalesced uri={s} " ++
+                        "superseded_version={} selected_version={}", .{
                         update.zig_uri,
                         superseded,
                         update.version,
@@ -715,7 +897,11 @@ const Middleware = struct {
 
                 middleware.markZlsUpdateStarted(update.zig_uri, update.generation_id);
                 var update_error: ?Error = null;
-                middleware.runZlsChangeUpdate(update.zig_uri, update.version, update.zig_text) catch |err| {
+                middleware.runZlsChangeUpdate(
+                    update.zig_uri,
+                    update.version,
+                    update.zig_text,
+                ) catch |err| {
                     update_error = err;
                 };
                 middleware.finishZlsUpdate(update.sequence, update_error);
@@ -724,14 +910,22 @@ const Middleware = struct {
         }
     }
 
-    fn markZlsUpdateStarted(middleware: *Middleware, zig_uri: []const u8, generation_id: usize) void {
+    fn markZlsUpdateStarted(
+        middleware: *Middleware,
+        zig_uri: []const u8,
+        generation_id: usize,
+    ) void {
         middleware.documents_mutex.lockUncancelable(middleware.io);
         defer middleware.documents_mutex.unlock(middleware.io);
         const state = middleware.documentForZigUri(zig_uri) orelse return;
         state.zls_synced_generation_id = generation_id;
     }
 
-    fn finishZlsUpdate(middleware: *Middleware, sequence: usize, maybe_error: ?Error) void {
+    fn finishZlsUpdate(
+        middleware: *Middleware,
+        sequence: usize,
+        maybe_error: ?Error,
+    ) void {
         middleware.zls_updates_mutex.lockUncancelable(middleware.io);
         defer middleware.zls_updates_mutex.unlock(middleware.io);
         middleware.zls_updates_completed = sequence;
@@ -749,7 +943,8 @@ const Middleware = struct {
     ) Error!void {
         const start = logStart(middleware.io);
         try middleware.syncLibraryChangeLocked(zig_uri, version, zig_text);
-        log.debug("ZLS update async -> textDocument/didChange uri={s} version={} elapsed_ns={}", .{
+        log.debug("ZLS update async -> textDocument/didChange " ++
+            "uri={s} version={} elapsed_ns={}", .{
             zig_uri,
             version,
             elapsedNs(middleware.io, start),
@@ -765,7 +960,10 @@ const Middleware = struct {
         var waited = false;
         while (middleware.zls_updates_completed < target) {
             waited = true;
-            middleware.zls_updates_changed.waitUncancelable(middleware.io, &middleware.zls_updates_mutex);
+            middleware.zls_updates_changed.waitUncancelable(
+                middleware.io,
+                &middleware.zls_updates_mutex,
+            );
         }
         const maybe_error = middleware.zls_update_error;
         middleware.zls_update_error = null;
@@ -781,10 +979,10 @@ const Middleware = struct {
 
     fn forwardDeclaration(
         middleware: *Middleware,
-        arena: std.mem.Allocator,
+        arena: Allocator,
         zy_uri: []const u8,
-        params: types.DeclarationParams,
-    ) Error!lsp.ResultType("textDocument/declaration") {
+        params: DeclarationParams,
+    ) Error!ResultType("textDocument/declaration") {
         return try forwardDefinitionLike(
             "textDocument/declaration",
             "declaration",
@@ -800,10 +998,10 @@ const Middleware = struct {
 
     fn forwardDefinition(
         middleware: *Middleware,
-        arena: std.mem.Allocator,
+        arena: Allocator,
         zy_uri: []const u8,
-        params: types.DefinitionParams,
-    ) Error!lsp.ResultType("textDocument/definition") {
+        params: DefinitionParams,
+    ) Error!ResultType("textDocument/definition") {
         return try forwardDefinitionLike(
             "textDocument/definition",
             "definition",
@@ -819,10 +1017,10 @@ const Middleware = struct {
 
     fn forwardTypeDefinition(
         middleware: *Middleware,
-        arena: std.mem.Allocator,
+        arena: Allocator,
         zy_uri: []const u8,
-        params: types.TypeDefinitionParams,
-    ) Error!lsp.ResultType("textDocument/typeDefinition") {
+        params: TypeDefinitionParams,
+    ) Error!ResultType("textDocument/typeDefinition") {
         return try forwardDefinitionLike(
             "textDocument/typeDefinition",
             "type definition",
@@ -840,19 +1038,27 @@ const Middleware = struct {
         comptime method: []const u8,
         comptime label: []const u8,
         middleware: *Middleware,
-        arena: std.mem.Allocator,
+        arena: Allocator,
         zy_uri: []const u8,
-        text_document: types.TextDocumentIdentifier,
-        position: types.Position,
-        work_done_token: ?types.ProgressToken,
-        partial_result_token: ?types.ProgressToken,
-    ) Error!lsp.ResultType(method) {
+        text_document: TextDocumentIdentifier,
+        position: Position,
+        work_done_token: ?ProgressToken,
+        partial_result_token: ?ProgressToken,
+    ) Error!ResultType(method) {
         const start = logStart(middleware.io);
-        log.debug("Zig forward {s} <- uri={s} zy_position={any}", .{ label, zy_uri, position });
+        log.debug(
+            "Zig forward {s} <- uri={s} zy_position={any}",
+            .{
+                label,
+                zy_uri,
+                position,
+            },
+        );
         const doc = try middleware.documentReady(zy_uri);
         const code_map = &doc.code_map;
         const span_index = code_map.zySpanIndexForPosition(position) orelse {
-            log.debug("Zig forward {s} -> uri={s} result=null reason=unmapped_zy elapsed_ns={}", .{
+            log.debug("Zig forward {s} -> uri={s} " ++
+                "result=null reason=unmapped_zy elapsed_ns={}", .{
                 label,
                 zy_uri,
                 elapsedNs(middleware.io, start),
@@ -869,7 +1075,7 @@ const Middleware = struct {
         };
         defer translation_context.deinit();
 
-        var mapped: lsp.ParamsType(method) = .{
+        var mapped: ParamsType(method) = .{
             .textDocument = text_document,
             .position = position,
             .workDoneToken = work_done_token,
@@ -877,7 +1083,8 @@ const Middleware = struct {
         };
         mapped.textDocument = .{ .uri = doc.zig_uri };
         mapped.position = (try translation_context.zyPositionToZig(position)) orelse {
-            log.debug("Zig forward {s} -> uri={s} result=null reason=mutated_zy span={} elapsed_ns={}", .{
+            log.debug("Zig forward {s} -> uri={s} " ++
+                "result=null reason=mutated_zy span={} elapsed_ns={}", .{
                 label,
                 zy_uri,
                 span_index,
@@ -885,7 +1092,8 @@ const Middleware = struct {
             });
             return null;
         };
-        log.debug("Zig forward {s} mapped uri={s} zig_uri={s} span={} zig_position={any}", .{
+        log.debug("Zig forward {s} mapped uri={s} zig_uri={s} " ++
+            "span={} zig_position={any}", .{
             label,
             zy_uri,
             doc.zig_uri,
@@ -894,15 +1102,23 @@ const Middleware = struct {
         });
 
         const result = (try middleware.request(arena, method, mapped)) orelse {
-            log.debug("Zig forward {s} -> uri={s} result=null reason=zls_null elapsed_ns={}", .{
+            log.debug("Zig forward {s} -> uri={s} " ++
+                "result=null reason=zls_null elapsed_ns={}", .{
                 label,
                 zy_uri,
                 elapsedNs(middleware.io, start),
             });
             return null;
         };
-        const translated = try translateDefinition(arena, result, &translation_context, doc.zig_uri, doc.zy_uri);
-        log.debug("Zig forward {s} -> uri={s} zls_count={} translated_count={} null={} elapsed_ns={}", .{
+        const translated = try translateDefinition(
+            arena,
+            result,
+            &translation_context,
+            doc.zig_uri,
+            doc.zy_uri,
+        );
+        log.debug("Zig forward {s} -> uri={s} " ++
+            "zls_count={} translated_count={} null={} elapsed_ns={}", .{
             label,
             zy_uri,
             definitionResultCount(result),
@@ -915,12 +1131,13 @@ const Middleware = struct {
 
     fn forwardReferences(
         middleware: *Middleware,
-        arena: std.mem.Allocator,
+        arena: Allocator,
         zy_uri: []const u8,
-        params: types.ReferenceParams,
+        params: ReferenceParams,
     ) Error!ForwardReferencesResult {
         const start = logStart(middleware.io);
-        log.debug("Zig forward references <- uri={s} zy_position={any} include_declaration={}", .{
+        log.debug("Zig forward references <- uri={s} " ++
+            "zy_position={any} include_declaration={}", .{
             zy_uri,
             params.position,
             params.context.includeDeclaration,
@@ -928,7 +1145,8 @@ const Middleware = struct {
         const doc = try middleware.documentReady(zy_uri);
         const code_map = &doc.code_map;
         const span_index = code_map.zySpanIndexForPosition(params.position) orelse {
-            log.debug("Zig forward references -> uri={s} result=null reason=unmapped_zy elapsed_ns={}", .{
+            log.debug("Zig forward references -> uri={s} " ++
+                "result=null reason=unmapped_zy elapsed_ns={}", .{
                 zy_uri,
                 elapsedNs(middleware.io, start),
             });
@@ -946,28 +1164,35 @@ const Middleware = struct {
 
         var mapped = params;
         mapped.textDocument = .{ .uri = doc.zig_uri };
-        mapped.position = (try translation_context.zyPositionToZig(params.position)) orelse {
-            log.debug("Zig forward references -> uri={s} result=null reason=mutated_zy span={} elapsed_ns={}", .{
-                zy_uri,
-                span_index,
-                elapsedNs(middleware.io, start),
-            });
-            return .{ .references = null, .enum_member = null };
-        };
-        log.debug("Zig forward references mapped uri={s} zig_uri={s} span={} zig_position={any}", .{
+        mapped.position =
+            (try translation_context.zyPositionToZig(params.position)) orelse {
+                log.debug("Zig forward references -> uri={s} " ++
+                    "result=null reason=mutated_zy span={} elapsed_ns={}", .{
+                    zy_uri,
+                    span_index,
+                    elapsedNs(middleware.io, start),
+                });
+                return .{ .references = null, .enum_member = null };
+            };
+        log.debug("Zig forward references mapped uri={s} zig_uri={s} " ++
+            "span={} zig_position={any}", .{
             zy_uri,
             doc.zig_uri,
             span_index,
             mapped.position,
         });
 
-        const hover = middleware.request(arena, "textDocument/hover", types.HoverParams{
+        const hover = middleware.request(arena, "textDocument/hover", HoverParams{
             .textDocument = mapped.textDocument,
             .position = mapped.position,
             .workDoneToken = null,
         }) catch |err| switch (err) {
             error.RequestFailed => blk: {
-                log.debug("Zig forward references hover -> uri={s} result=null reason=request_failed", .{zy_uri});
+                log.debug(
+                    "Zig forward references hover -> uri={s} " ++
+                        "result=null reason=request_failed",
+                    .{zy_uri},
+                );
                 break :blk null;
             },
             else => return err,
@@ -977,15 +1202,27 @@ const Middleware = struct {
         else
             null;
 
-        const result = (try middleware.request(arena, "textDocument/references", mapped)) orelse {
-            log.debug("Zig forward references -> uri={s} result=null reason=zls_null elapsed_ns={}", .{
+        const result = (try middleware.request(
+            arena,
+            "textDocument/references",
+            mapped,
+        )) orelse {
+            log.debug("Zig forward references -> uri={s} " ++
+                "result=null reason=zls_null elapsed_ns={}", .{
                 zy_uri,
                 elapsedNs(middleware.io, start),
             });
             return .{ .references = null, .enum_member = enum_member };
         };
-        const translated = try translateLocations(arena, result, &translation_context, doc.zig_uri, doc.zy_uri);
-        log.debug("Zig forward references -> uri={s} zls_count={} translated_count={} null={} elapsed_ns={}", .{
+        const translated = try translateLocations(
+            arena,
+            result,
+            &translation_context,
+            doc.zig_uri,
+            doc.zy_uri,
+        );
+        log.debug("Zig forward references -> uri={s} " ++
+            "zls_count={} translated_count={} null={} elapsed_ns={}", .{
             zy_uri,
             result.len,
             if (translated) |locations| locations.len else 0,
@@ -997,7 +1234,7 @@ const Middleware = struct {
 
     fn terminalEnumReferences(
         middleware: *Middleware,
-        arena: std.mem.Allocator,
+        arena: Allocator,
         zy_uri: []const u8,
         enum_name: []const u8,
         terminal_name: []const u8,
@@ -1005,8 +1242,14 @@ const Middleware = struct {
     ) Error!TerminalEnumReferencesResult {
         const start = logStart(middleware.io);
         const doc = try middleware.documentReady(zy_uri);
-        const zig_position = tokenEnumMemberPosition(doc.zig_text, enum_name, terminal_name) orelse {
-            log.debug("Zig terminal references -> uri={s} enum={s} terminal={s} result=null reason=missing_enum_member elapsed_ns={}", .{
+        const zig_position = tokenEnumMemberPosition(
+            doc.zig_text,
+            enum_name,
+            terminal_name,
+        ) orelse {
+            log.debug("Zig terminal references -> uri={s} " ++
+                "enum={s} terminal={s} " ++
+                "result=null reason=missing_enum_member elapsed_ns={}", .{
                 zy_uri,
                 enum_name,
                 terminal_name,
@@ -1014,7 +1257,8 @@ const Middleware = struct {
             });
             return .enum_member_missing;
         };
-        log.debug("Zig terminal references mapped uri={s} zig_uri={s} enum={s} terminal={s} zig_position={any}", .{
+        log.debug("Zig terminal references mapped uri={s} zig_uri={s} " ++
+            "enum={s} terminal={s} zig_position={any}", .{
             zy_uri,
             doc.zig_uri,
             enum_name,
@@ -1022,13 +1266,14 @@ const Middleware = struct {
             zig_position,
         });
 
-        const result = (try middleware.request(arena, "textDocument/references", types.ReferenceParams{
-            .textDocument = .{ .uri = doc.zig_uri },
-            .position = zig_position,
-            .context = .{ .includeDeclaration = include_declaration },
-            .workDoneToken = null,
-            .partialResultToken = null,
-        })) orelse return .{ .references = null };
+        const result =
+            (try middleware.request(arena, "textDocument/references", ReferenceParams{
+                .textDocument = .{ .uri = doc.zig_uri },
+                .position = zig_position,
+                .context = .{ .includeDeclaration = include_declaration },
+                .workDoneToken = null,
+                .partialResultToken = null,
+            })) orelse return .{ .references = null };
         var translation_context = RequestTranslationContext{
             .allocator = middleware.allocator,
             .map = &doc.code_map,
@@ -1039,8 +1284,16 @@ const Middleware = struct {
         };
         defer translation_context.deinit();
 
-        const translated = try translateLocations(arena, result, &translation_context, doc.zig_uri, doc.zy_uri);
-        log.debug("Zig terminal references -> uri={s} enum={s} terminal={s} zls_count={} translated_count={} elapsed_ns={}", .{
+        const translated = try translateLocations(
+            arena,
+            result,
+            &translation_context,
+            doc.zig_uri,
+            doc.zy_uri,
+        );
+        log.debug("Zig terminal references -> uri={s} " ++
+            "enum={s} terminal={s} " ++
+            "zls_count={} translated_count={} elapsed_ns={}", .{
             zy_uri,
             enum_name,
             terminal_name,
@@ -1053,16 +1306,23 @@ const Middleware = struct {
 
     fn forwardDocumentHighlight(
         middleware: *Middleware,
-        arena: std.mem.Allocator,
+        arena: Allocator,
         zy_uri: []const u8,
-        params: types.DocumentHighlightParams,
-    ) Error!lsp.ResultType("textDocument/documentHighlight") {
+        params: DocumentHighlightParams,
+    ) Error!ResultType("textDocument/documentHighlight") {
         const start = logStart(middleware.io);
-        log.debug("Zig forward documentHighlight <- uri={s} zy_position={any}", .{ zy_uri, params.position });
+        log.debug(
+            "Zig forward documentHighlight <- uri={s} zy_position={any}",
+            .{
+                zy_uri,
+                params.position,
+            },
+        );
         const doc = try middleware.documentReady(zy_uri);
         const code_map = &doc.code_map;
         const span_index = code_map.zySpanIndexForPosition(params.position) orelse {
-            log.debug("Zig forward documentHighlight -> uri={s} result=null reason=unmapped_zy elapsed_ns={}", .{
+            log.debug("Zig forward documentHighlight -> uri={s} " ++
+                "result=null reason=unmapped_zy elapsed_ns={}", .{
                 zy_uri,
                 elapsedNs(middleware.io, start),
             });
@@ -1080,30 +1340,43 @@ const Middleware = struct {
 
         var mapped = params;
         mapped.textDocument = .{ .uri = doc.zig_uri };
-        mapped.position = (try translation_context.zyPositionToZig(params.position)) orelse {
-            log.debug("Zig forward documentHighlight -> uri={s} result=null reason=mutated_zy span={} elapsed_ns={}", .{
-                zy_uri,
-                span_index,
-                elapsedNs(middleware.io, start),
-            });
-            return null;
-        };
-        log.debug("Zig forward documentHighlight mapped uri={s} zig_uri={s} span={} zig_position={any}", .{
+        mapped.position =
+            (try translation_context.zyPositionToZig(params.position)) orelse {
+                log.debug("Zig forward documentHighlight -> uri={s} " ++
+                    "result=null reason=mutated_zy span={} elapsed_ns={}", .{
+                    zy_uri,
+                    span_index,
+                    elapsedNs(middleware.io, start),
+                });
+                return null;
+            };
+        log.debug("Zig forward documentHighlight mapped uri={s} zig_uri={s} " ++
+            "span={} zig_position={any}", .{
             zy_uri,
             doc.zig_uri,
             span_index,
             mapped.position,
         });
 
-        const result = (try middleware.request(arena, "textDocument/documentHighlight", mapped)) orelse {
-            log.debug("Zig forward documentHighlight -> uri={s} result=null reason=zls_null elapsed_ns={}", .{
+        const result = (try middleware.request(
+            arena,
+            "textDocument/documentHighlight",
+            mapped,
+        )) orelse {
+            log.debug("Zig forward documentHighlight -> uri={s} " ++
+                "result=null reason=zls_null elapsed_ns={}", .{
                 zy_uri,
                 elapsedNs(middleware.io, start),
             });
             return null;
         };
-        const translated = try translateDocumentHighlights(arena, result, &translation_context);
-        log.debug("Zig forward documentHighlight -> uri={s} zls_count={} translated_count={} null={} elapsed_ns={}", .{
+        const translated = try translateDocumentHighlights(
+            arena,
+            result,
+            &translation_context,
+        );
+        log.debug("Zig forward documentHighlight -> uri={s} " ++
+            "zls_count={} translated_count={} null={} elapsed_ns={}", .{
             zy_uri,
             result.len,
             if (translated) |highlights| highlights.len else 0,
@@ -1115,16 +1388,23 @@ const Middleware = struct {
 
     fn forwardCompletion(
         middleware: *Middleware,
-        arena: std.mem.Allocator,
+        arena: Allocator,
         zy_uri: []const u8,
-        params: types.CompletionParams,
-    ) Error!lsp.ResultType("textDocument/completion") {
+        params: CompletionParams,
+    ) Error!ResultType("textDocument/completion") {
         const start = logStart(middleware.io);
-        log.debug("Zig forward completion <- uri={s} zy_position={any}", .{ zy_uri, params.position });
+        log.debug(
+            "Zig forward completion <- uri={s} zy_position={any}",
+            .{
+                zy_uri,
+                params.position,
+            },
+        );
         const doc = try middleware.documentReady(zy_uri);
         const code_map = &doc.code_map;
         const span_index = code_map.zySpanIndexForPosition(params.position) orelse {
-            log.debug("Zig forward completion -> uri={s} result=null reason=unmapped_zy elapsed_ns={}", .{
+            log.debug("Zig forward completion -> uri={s} " ++
+                "result=null reason=unmapped_zy elapsed_ns={}", .{
                 zy_uri,
                 elapsedNs(middleware.io, start),
             });
@@ -1142,15 +1422,18 @@ const Middleware = struct {
 
         var mapped = params;
         mapped.textDocument = .{ .uri = doc.zig_uri };
-        mapped.position = (try translation_context.zyPositionToZig(params.position)) orelse {
-            log.debug("Zig forward completion -> uri={s} result=null reason=mutated_zy span={} elapsed_ns={}", .{
-                zy_uri,
-                span_index,
-                elapsedNs(middleware.io, start),
-            });
-            return null;
-        };
-        log.debug("Zig forward completion mapped uri={s} zig_uri={s} span={} zig_position={any}", .{
+        mapped.position =
+            (try translation_context.zyPositionToZig(params.position)) orelse {
+                log.debug("Zig forward completion -> uri={s} " ++
+                    "result=null reason=mutated_zy span={} elapsed_ns={}", .{
+                    zy_uri,
+                    span_index,
+                    elapsedNs(middleware.io, start),
+                });
+                return null;
+            };
+        log.debug("Zig forward completion mapped uri={s} zig_uri={s} " ++
+            "span={} zig_position={any}", .{
             zy_uri,
             doc.zig_uri,
             span_index,
@@ -1160,7 +1443,8 @@ const Middleware = struct {
         var result = try middleware.request(arena, "textDocument/completion", mapped);
         const zls_count = completionResultCount(result);
         try translateCompletionResult(arena, &result, &translation_context);
-        log.debug("Zig forward completion -> uri={s} zls_count={} translated_count={} null={} elapsed_ns={}", .{
+        log.debug("Zig forward completion -> uri={s} " ++
+            "zls_count={} translated_count={} null={} elapsed_ns={}", .{
             zy_uri,
             zls_count,
             completionResultCount(result),
@@ -1172,16 +1456,23 @@ const Middleware = struct {
 
     fn forwardSignatureHelp(
         middleware: *Middleware,
-        arena: std.mem.Allocator,
+        arena: Allocator,
         zy_uri: []const u8,
-        params: types.SignatureHelpParams,
-    ) Error!lsp.ResultType("textDocument/signatureHelp") {
+        params: SignatureHelpParams,
+    ) Error!ResultType("textDocument/signatureHelp") {
         const start = logStart(middleware.io);
-        log.debug("Zig forward signatureHelp <- uri={s} zy_position={any}", .{ zy_uri, params.position });
+        log.debug(
+            "Zig forward signatureHelp <- uri={s} zy_position={any}",
+            .{
+                zy_uri,
+                params.position,
+            },
+        );
         const doc = try middleware.documentReady(zy_uri);
         const code_map = &doc.code_map;
         const span_index = code_map.zySpanIndexForPosition(params.position) orelse {
-            log.debug("Zig forward signatureHelp -> uri={s} result=null reason=unmapped_zy elapsed_ns={}", .{
+            log.debug("Zig forward signatureHelp -> uri={s} " ++
+                "result=null reason=unmapped_zy elapsed_ns={}", .{
                 zy_uri,
                 elapsedNs(middleware.io, start),
             });
@@ -1199,23 +1490,31 @@ const Middleware = struct {
 
         var mapped = params;
         mapped.textDocument = .{ .uri = doc.zig_uri };
-        mapped.position = (try translation_context.zyPositionToZig(params.position)) orelse {
-            log.debug("Zig forward signatureHelp -> uri={s} result=null reason=mutated_zy span={} elapsed_ns={}", .{
-                zy_uri,
-                span_index,
-                elapsedNs(middleware.io, start),
-            });
-            return null;
-        };
-        log.debug("Zig forward signatureHelp mapped uri={s} zig_uri={s} span={} zig_position={any}", .{
+        mapped.position =
+            (try translation_context.zyPositionToZig(params.position)) orelse {
+                log.debug("Zig forward signatureHelp -> uri={s} " ++
+                    "result=null reason=mutated_zy span={} elapsed_ns={}", .{
+                    zy_uri,
+                    span_index,
+                    elapsedNs(middleware.io, start),
+                });
+                return null;
+            };
+        log.debug("Zig forward signatureHelp mapped uri={s} zig_uri={s} " ++
+            "span={} zig_position={any}", .{
             zy_uri,
             doc.zig_uri,
             span_index,
             mapped.position,
         });
 
-        const result = try middleware.request(arena, "textDocument/signatureHelp", mapped);
-        log.debug("Zig forward signatureHelp -> uri={s} result_count={} null={} elapsed_ns={}", .{
+        const result = try middleware.request(
+            arena,
+            "textDocument/signatureHelp",
+            mapped,
+        );
+        log.debug("Zig forward signatureHelp -> uri={s} " ++
+            "result_count={} null={} elapsed_ns={}", .{
             zy_uri,
             if (result) |help| help.signatures.len else 0,
             result == null,
@@ -1226,15 +1525,18 @@ const Middleware = struct {
 
     fn forwardInlayHint(
         middleware: *Middleware,
-        arena: std.mem.Allocator,
+        arena: Allocator,
         zy_uri: []const u8,
-        params: types.InlayHintParams,
-    ) Error!lsp.ResultType("textDocument/inlayHint") {
+        params: InlayHintParams,
+    ) Error!ResultType("textDocument/inlayHint") {
         const start = logStart(middleware.io);
-        log.debug("Zig forward inlayHint <- uri={s} zy_range={any}", .{ zy_uri, params.range });
+        log.debug(
+            "Zig forward inlayHint <- uri={s} zy_range={any}",
+            .{ zy_uri, params.range },
+        );
         const doc = try middleware.documentReady(zy_uri);
         const code_map = &doc.code_map;
-        var mapped_range: ?types.Range = null;
+        var mapped_range: ?Range = null;
         var active_span_index: ?usize = null;
         var spans_scanned: usize = 0;
         var spans_intersected: usize = 0;
@@ -1246,10 +1548,19 @@ const Middleware = struct {
             const zy_range = zyRangeFromTsRange(code_map.zy_range.items[span_index]);
             if (!positionLessThan(zy_range.start, params.range.end)) break;
 
-            const request_range = rangeIntersection(params.range, zy_range) orelse continue;
+            const request_range = rangeIntersection(params.range, zy_range) orelse
+                continue;
             spans_intersected += 1;
-            const mapped_start = code_map.zyPositionToZigInSpanFromText(span_index, doc.zy_text, request_range.start);
-            const mapped_end = code_map.zyPositionToZigInSpanFromText(span_index, doc.zy_text, request_range.end);
+            const mapped_start = code_map.zyPositionToZigInSpanFromText(
+                span_index,
+                doc.zy_text,
+                request_range.start,
+            );
+            const mapped_end = code_map.zyPositionToZigInSpanFromText(
+                span_index,
+                doc.zy_text,
+                request_range.end,
+            );
             mapped_range = rangeUnion(mapped_range, .{
                 .start = mapped_start,
                 .end = mapped_end,
@@ -1258,7 +1569,9 @@ const Middleware = struct {
         }
 
         const resolved_range = mapped_range orelse {
-            log.debug("Zig forward inlayHint -> uri={s} result=null reason=unmapped_range spans_scanned={} spans_intersected={} elapsed_ns={}", .{
+            log.debug("Zig forward inlayHint -> uri={s} " ++
+                "result=null reason=unmapped_range " ++
+                "spans_scanned={} spans_intersected={} elapsed_ns={}", .{
                 zy_uri,
                 spans_scanned,
                 spans_intersected,
@@ -1267,7 +1580,9 @@ const Middleware = struct {
             return null;
         };
         const resolved_active_span_index = active_span_index orelse {
-            log.debug("Zig forward inlayHint -> uri={s} result=null reason=no_active_span spans_scanned={} spans_intersected={} elapsed_ns={}", .{
+            log.debug("Zig forward inlayHint -> uri={s} " ++
+                "result=null reason=no_active_span " ++
+                "spans_scanned={} spans_intersected={} elapsed_ns={}", .{
                 zy_uri,
                 spans_scanned,
                 spans_intersected,
@@ -1278,7 +1593,9 @@ const Middleware = struct {
         var mapped = params;
         mapped.textDocument = .{ .uri = doc.zig_uri };
         mapped.range = resolved_range;
-        log.debug("Zig forward inlayHint mapped uri={s} zig_uri={s} zy_range={any} zig_range={any} spans_scanned={} spans_intersected={} active_span={}", .{
+        log.debug("Zig forward inlayHint mapped uri={s} zig_uri={s} " ++
+            "zy_range={any} zig_range={any} " ++
+            "spans_scanned={} spans_intersected={} active_span={}", .{
             zy_uri,
             doc.zig_uri,
             params.range,
@@ -1288,15 +1605,21 @@ const Middleware = struct {
             resolved_active_span_index,
         });
 
-        const result = (try middleware.request(arena, "textDocument/inlayHint", mapped)) orelse {
-            log.debug("Zig forward inlayHint -> uri={s} result=null reason=zls_null elapsed_ns={}", .{
+        const result = (try middleware.request(
+            arena,
+            "textDocument/inlayHint",
+            mapped,
+        )) orelse {
+            log.debug("Zig forward inlayHint -> uri={s} " ++
+                "result=null reason=zls_null elapsed_ns={}", .{
                 zy_uri,
                 elapsedNs(middleware.io, start),
             });
             return null;
         };
         if (result.len == 0) {
-            log.debug("Zig forward inlayHint -> uri={s} result=null reason=zls_empty elapsed_ns={}", .{
+            log.debug("Zig forward inlayHint -> uri={s} " ++
+                "result=null reason=zls_empty elapsed_ns={}", .{
                 zy_uri,
                 elapsedNs(middleware.io, start),
             });
@@ -1312,8 +1635,15 @@ const Middleware = struct {
         };
         defer translation_context.deinit();
 
-        const translated = try translateInlayHints(arena, result, &translation_context, doc.zig_uri, doc.zy_uri);
-        log.debug("Zig forward inlayHint -> uri={s} zls_count={} translated_count={} dropped_count={} elapsed_ns={}", .{
+        const translated = try translateInlayHints(
+            arena,
+            result,
+            &translation_context,
+            doc.zig_uri,
+            doc.zy_uri,
+        );
+        log.debug("Zig forward inlayHint -> uri={s} " ++
+            "zls_count={} translated_count={} dropped_count={} elapsed_ns={}", .{
             zy_uri,
             result.len,
             translated.len,
@@ -1325,18 +1655,20 @@ const Middleware = struct {
 
     fn forwardDocumentSymbols(
         middleware: *Middleware,
-        arena: std.mem.Allocator,
+        arena: Allocator,
         zy_uri: []const u8,
-    ) Error!?[]const types.DocumentSymbol {
+    ) Error!?[]const DocumentSymbol {
         const start = logStart(middleware.io);
         log.debug("Zig forward documentSymbol <- uri={s}", .{zy_uri});
         const doc = try middleware.documentReady(zy_uri);
         const code_map = &doc.code_map;
-        const request_result = try middleware.request(arena, "textDocument/documentSymbol", .{
-            .textDocument = .{ .uri = doc.zig_uri },
-        });
+        const request_result =
+            try middleware.request(arena, "textDocument/documentSymbol", .{
+                .textDocument = .{ .uri = doc.zig_uri },
+            });
         const result = request_result orelse {
-            log.debug("Zig forward documentSymbol -> uri={s} result=null reason=zls_null elapsed_ns={}", .{
+            log.debug("Zig forward documentSymbol -> uri={s} " ++
+                "result=null reason=zls_null elapsed_ns={}", .{
                 zy_uri,
                 elapsedNs(middleware.io, start),
             });
@@ -1351,8 +1683,13 @@ const Middleware = struct {
             .active_span_index = null,
         };
         defer translation_context.deinit();
-        const translated = try translateDocumentSymbols(arena, result, &translation_context);
-        log.debug("Zig forward documentSymbol -> uri={s} zls_count={} translated_count={} null={} elapsed_ns={}", .{
+        const translated = try translateDocumentSymbols(
+            arena,
+            result,
+            &translation_context,
+        );
+        log.debug("Zig forward documentSymbol -> uri={s} " ++
+            "zls_count={} translated_count={} null={} elapsed_ns={}", .{
             zy_uri,
             documentSymbolResultCount(request_result),
             if (translated) |symbols| symbols.len else 0,
@@ -1364,10 +1701,10 @@ const Middleware = struct {
 
     fn forwardSemanticTokensFull(
         middleware: *Middleware,
-        arena: std.mem.Allocator,
+        arena: Allocator,
         zy_uri: []const u8,
-        params: types.SemanticTokensParams,
-    ) Error!lsp.ResultType("textDocument/semanticTokens/full") {
+        params: SemanticTokensParams,
+    ) Error!ResultType("textDocument/semanticTokens/full") {
         const start = logStart(middleware.io);
         log.debug("Zig forward semanticTokens/full <- uri={s}", .{zy_uri});
         const current = (try middleware.ensureSemanticTokensCurrent(arena, zy_uri, .{
@@ -1375,9 +1712,11 @@ const Middleware = struct {
             .workDoneToken = params.workDoneToken,
             .partialResultToken = params.partialResultToken,
         })) orelse return null;
-        const zy_result_id = try middleware.storeSemanticTokensSnapshotFromCurrent(zy_uri, current);
+        const zy_result_id =
+            try middleware.storeSemanticTokensSnapshotFromCurrent(zy_uri, current);
 
-        log.debug("Zig forward semanticTokens/full -> uri={s} route=current token_count={} elapsed_ns={}", .{
+        log.debug("Zig forward semanticTokens/full -> uri={s} " ++
+            "route=current token_count={} elapsed_ns={}", .{
             zy_uri,
             current.zy_data.len / 5,
             elapsedNs(middleware.io, start),
@@ -1390,20 +1729,32 @@ const Middleware = struct {
 
     fn forwardSemanticTokensFullDelta(
         middleware: *Middleware,
-        arena: std.mem.Allocator,
+        arena: Allocator,
         zy_uri: []const u8,
-        params: types.SemanticTokensDeltaParams,
-    ) Error!lsp.ResultType("textDocument/semanticTokens/full/delta") {
+        params: SemanticTokensDeltaParams,
+    ) Error!ResultType("textDocument/semanticTokens/full/delta") {
         const start = logStart(middleware.io);
-        log.debug("Zig forward semanticTokens/full/delta <- uri={s} previous={s}", .{ zy_uri, params.previousResultId });
+        log.debug(
+            "Zig forward semanticTokens/full/delta <- uri={s} previous={s}",
+            .{
+                zy_uri,
+                params.previousResultId,
+            },
+        );
         const current = (try middleware.ensureSemanticTokensCurrent(arena, zy_uri, .{
             .textDocument = params.textDocument,
             .workDoneToken = params.workDoneToken,
             .partialResultToken = params.partialResultToken,
         })) orelse return null;
-        const snapshot = middleware.semanticTokensSnapshot(zy_uri, params.previousResultId) orelse {
-            const zy_result_id = try middleware.storeSemanticTokensSnapshotFromCurrent(zy_uri, current);
-            log.debug("Zig forward semanticTokens/full/delta -> uri={s} route=current_full reason=unknown_previous token_count={} elapsed_ns={}", .{
+        const snapshot = middleware.semanticTokensSnapshot(
+            zy_uri,
+            params.previousResultId,
+        ) orelse {
+            const zy_result_id =
+                try middleware.storeSemanticTokensSnapshotFromCurrent(zy_uri, current);
+            log.debug("Zig forward semanticTokens/full/delta -> uri={s} " ++
+                "route=current_full reason=unknown_previous " ++
+                "token_count={} elapsed_ns={}", .{
                 zy_uri,
                 current.zy_data.len / 5,
                 elapsedNs(middleware.io, start),
@@ -1414,9 +1765,15 @@ const Middleware = struct {
             } };
         };
 
-        const zy_edits = try semanticTokenDeltaEdits(arena, snapshot.zy_data, current.zy_data);
-        const zy_result_id = try middleware.storeSemanticTokensSnapshotFromCurrent(zy_uri, current);
-        log.debug("Zig forward semanticTokens/full/delta -> uri={s} route=current_delta zy_edits={} elapsed_ns={}", .{
+        const zy_edits = try semanticTokenDeltaEdits(
+            arena,
+            snapshot.zy_data,
+            current.zy_data,
+        );
+        const zy_result_id =
+            try middleware.storeSemanticTokensSnapshotFromCurrent(zy_uri, current);
+        log.debug("Zig forward semanticTokens/full/delta -> uri={s} " ++
+            "route=current_delta zy_edits={} elapsed_ns={}", .{
             zy_uri,
             zy_edits.len,
             elapsedNs(middleware.io, start),
@@ -1429,20 +1786,28 @@ const Middleware = struct {
 
     fn forwardSemanticTokensRange(
         middleware: *Middleware,
-        arena: std.mem.Allocator,
+        arena: Allocator,
         zy_uri: []const u8,
-        params: types.SemanticTokensRangeParams,
-    ) Error!lsp.ResultType("textDocument/semanticTokens/range") {
+        params: SemanticTokensRangeParams,
+    ) Error!ResultType("textDocument/semanticTokens/range") {
         const start = logStart(middleware.io);
-        log.debug("Zig forward semanticTokens/range <- uri={s} zy_range={any}", .{ zy_uri, params.range });
+        log.debug(
+            "Zig forward semanticTokens/range <- uri={s} zy_range={any}",
+            .{ zy_uri, params.range },
+        );
         const current = (try middleware.ensureSemanticTokensCurrent(arena, zy_uri, .{
             .textDocument = params.textDocument,
             .workDoneToken = params.workDoneToken,
             .partialResultToken = params.partialResultToken,
         })) orelse return null;
-        const range_data = try semanticTokenDataForRange(arena, current.zy_index, params.range);
+        const range_data = try semanticTokenDataForRange(
+            arena,
+            current.zy_index,
+            params.range,
+        );
 
-        log.debug("Zig forward semanticTokens/range -> uri={s} route=current token_count={} elapsed_ns={}", .{
+        log.debug("Zig forward semanticTokens/range -> uri={s} " ++
+            "route=current token_count={} elapsed_ns={}", .{
             zy_uri,
             range_data.len / 5,
             elapsedNs(middleware.io, start),
@@ -1455,10 +1820,10 @@ const Middleware = struct {
 
     fn forwardRename(
         middleware: *Middleware,
-        arena: std.mem.Allocator,
+        arena: Allocator,
         zy_uri: []const u8,
-        params: types.RenameParams,
-    ) Error!lsp.ResultType("textDocument/rename") {
+        params: RenameParams,
+    ) Error!ResultType("textDocument/rename") {
         const start = logStart(middleware.io);
         log.debug("Zig forward rename <- uri={s} zy_position={any} new_name_len={}", .{
             zy_uri,
@@ -1468,7 +1833,8 @@ const Middleware = struct {
         const doc = try middleware.documentReady(zy_uri);
         const code_map = &doc.code_map;
         const span_index = code_map.zySpanIndexForPosition(params.position) orelse {
-            log.debug("Zig forward rename -> uri={s} result=null reason=unmapped_zy elapsed_ns={}", .{
+            log.debug("Zig forward rename -> uri={s} " ++
+                "result=null reason=unmapped_zy elapsed_ns={}", .{
                 zy_uri,
                 elapsedNs(middleware.io, start),
             });
@@ -1486,30 +1852,45 @@ const Middleware = struct {
 
         var mapped = params;
         mapped.textDocument = .{ .uri = doc.zig_uri };
-        mapped.position = (try translation_context.zyPositionToZig(params.position)) orelse {
-            log.debug("Zig forward rename -> uri={s} result=null reason=mutated_zy span={} elapsed_ns={}", .{
-                zy_uri,
-                span_index,
-                elapsedNs(middleware.io, start),
-            });
-            return null;
-        };
-        log.debug("Zig forward rename mapped uri={s} zig_uri={s} span={} zig_position={any}", .{
+        mapped.position =
+            (try translation_context.zyPositionToZig(params.position)) orelse {
+                log.debug("Zig forward rename -> uri={s} " ++
+                    "result=null reason=mutated_zy span={} elapsed_ns={}", .{
+                    zy_uri,
+                    span_index,
+                    elapsedNs(middleware.io, start),
+                });
+                return null;
+            };
+        log.debug("Zig forward rename mapped uri={s} zig_uri={s} " ++
+            "span={} zig_position={any}", .{
             zy_uri,
             doc.zig_uri,
             span_index,
             mapped.position,
         });
 
-        const result = (try middleware.request(arena, "textDocument/rename", mapped)) orelse {
-            log.debug("Zig forward rename -> uri={s} result=null reason=zls_null elapsed_ns={}", .{
+        const result = (try middleware.request(
+            arena,
+            "textDocument/rename",
+            mapped,
+        )) orelse {
+            log.debug("Zig forward rename -> uri={s} " ++
+                "result=null reason=zls_null elapsed_ns={}", .{
                 zy_uri,
                 elapsedNs(middleware.io, start),
             });
             return null;
         };
-        const translated = try translateWorkspaceEdit(arena, result, &translation_context, doc.zig_uri, doc.zy_uri);
-        log.debug("Zig forward rename -> uri={s} zls_edit_count={} translated_edit_count={} null={} elapsed_ns={}", .{
+        const translated = try translateWorkspaceEdit(
+            arena,
+            result,
+            &translation_context,
+            doc.zig_uri,
+            doc.zy_uri,
+        );
+        log.debug("Zig forward rename -> uri={s} " ++
+            "zls_edit_count={} translated_edit_count={} null={} elapsed_ns={}", .{
             zy_uri,
             workspaceEditCount(result),
             if (translated) |edit| workspaceEditCount(edit) else 0,
@@ -1567,7 +1948,7 @@ const Middleware = struct {
 
     fn translateSemanticTokensForDocument(
         middleware: *Middleware,
-        arena: std.mem.Allocator,
+        arena: Allocator,
         doc: *ZigDocument,
         data: []u32,
     ) Error![]const u32 {
@@ -1585,7 +1966,7 @@ const Middleware = struct {
 
     fn translateSemanticTokenRangeForDocument(
         middleware: *Middleware,
-        arena: std.mem.Allocator,
+        arena: Allocator,
         doc: *ZigDocument,
         data: []u32,
     ) Error![]const u32 {
@@ -1603,11 +1984,11 @@ const Middleware = struct {
 
     fn translateSemanticTokenRangeForDocumentFiltered(
         middleware: *Middleware,
-        arena: std.mem.Allocator,
+        arena: Allocator,
         doc: *ZigDocument,
         data: []const u32,
-        requested_zig_range: types.Range,
-        replacement_zy_range: types.Range,
+        requested_zig_range: Range,
+        replacement_zy_range: Range,
     ) Error!FilteredSemanticTokens {
         var translation_context = RequestTranslationContext{
             .allocator = middleware.allocator,
@@ -1629,12 +2010,13 @@ const Middleware = struct {
 
     fn ensureSemanticTokensCurrent(
         middleware: *Middleware,
-        arena: std.mem.Allocator,
+        arena: Allocator,
         zy_uri: []const u8,
-        params: types.SemanticTokensParams,
+        params: SemanticTokensParams,
     ) Error!?*const SemanticTokenCollection {
         const doc = try middleware.documentReady(zy_uri);
-        const state = middleware.documents.getPtr(zy_uri) orelse return error.MissingZigDocument;
+        const state = middleware.documents.getPtr(zy_uri) orelse
+            return error.MissingZigDocument;
         if (state.semantic_tokens_current) |*current| {
             if (current.version == doc.version) return current;
             try middleware.updateSemanticTokensCurrent(arena, zy_uri, doc, current, null);
@@ -1645,26 +2027,41 @@ const Middleware = struct {
 
     fn initSemanticTokensCurrent(
         middleware: *Middleware,
-        arena: std.mem.Allocator,
+        arena: Allocator,
         zy_uri: []const u8,
         doc: *ZigDocument,
-        params: types.SemanticTokensParams,
+        params: SemanticTokensParams,
     ) Error!?*const SemanticTokenCollection {
         const start = logStart(middleware.io);
         var mapped = params;
         mapped.textDocument = .{ .uri = doc.zig_uri };
-        const result = (try middleware.requestZlsLocked(arena, "textDocument/semanticTokens/full", mapped)) orelse {
-            log.debug("Zig semantic current init_full uri={s} result=null reason=zls_null elapsed_ns={}", .{
+        const result = (try middleware.requestZlsLocked(
+            arena,
+            "textDocument/semanticTokens/full",
+            mapped,
+        )) orelse {
+            log.debug("Zig semantic current init_full uri={s} " ++
+                "result=null reason=zls_null elapsed_ns={}", .{
                 zy_uri,
                 elapsedNs(middleware.io, start),
             });
             return null;
         };
-        const translated_data = try middleware.translateSemanticTokenRangeForDocument(arena, doc, @constCast(result.data));
+        const translated_data = try middleware.translateSemanticTokenRangeForDocument(
+            arena,
+            doc,
+            @constCast(result.data),
+        );
         const owned_zy_data = try middleware.allocator.dupe(u32, translated_data);
         errdefer middleware.allocator.free(owned_zy_data);
-        const current = try middleware.replaceSemanticTokensCurrentOwned(zy_uri, doc, owned_zy_data, null);
-        log.debug("Zig semantic current init_full uri={s} zls_tokens={} translated_tokens={} elapsed_ns={}", .{
+        const current = try middleware.replaceSemanticTokensCurrentOwned(
+            zy_uri,
+            doc,
+            owned_zy_data,
+            null,
+        );
+        log.debug("Zig semantic current init_full uri={s} " ++
+            "zls_tokens={} translated_tokens={} elapsed_ns={}", .{
             zy_uri,
             result.data.len / 5,
             translated_data.len / 5,
@@ -1675,14 +2072,19 @@ const Middleware = struct {
 
     fn updateSemanticTokensCurrent(
         middleware: *Middleware,
-        arena: std.mem.Allocator,
+        arena: Allocator,
         zy_uri: []const u8,
         doc: *ZigDocument,
         current: *const SemanticTokenCollection,
         maybe_dirty: ?SemanticDirtyRange,
     ) Error!void {
         if (std.mem.eql(u8, doc.zig_text, current.zig_text)) {
-            try middleware.updateSemanticTokensCurrentWithoutZigChange(zy_uri, doc, current, maybe_dirty);
+            try middleware.updateSemanticTokensCurrentWithoutZigChange(
+                zy_uri,
+                doc,
+                current,
+                maybe_dirty,
+            );
             return;
         }
 
@@ -1703,7 +2105,7 @@ const Middleware = struct {
         );
         defer middleware.allocator.free(dirty_zig_ranges_owned);
 
-        var fallback_zig_ranges = [_]types.Range{fullDocumentRange(doc.zig_text)};
+        var fallback_zig_ranges = [_]Range{fullDocumentRange(doc.zig_text)};
         const dirty_zig_ranges = if (dirty_zig_ranges_owned.len == 0) blk: {
             route = .update_whole_range;
             break :blk fallback_zig_ranges[0..];
@@ -1714,15 +2116,21 @@ const Middleware = struct {
         }
         const map_ns = elapsedNs(middleware.io, map_start);
 
-        const mapped: types.SemanticTokensRangeParams = .{
+        const mapped: SemanticTokensRangeParams = .{
             .textDocument = .{ .uri = doc.zig_uri },
             .range = zig_range,
             .workDoneToken = null,
             .partialResultToken = null,
         };
         const zls_start = logStart(middleware.io);
-        const range_result = (try middleware.requestZlsLocked(arena, "textDocument/semanticTokens/range", mapped)) orelse {
-            log.debug("Zig semantic current {t} uri={s} result=null reason=zls_range_null map_ns={} zls_ns={} elapsed_ns={}", .{
+        const range_result = (try middleware.requestZlsLocked(
+            arena,
+            "textDocument/semanticTokens/range",
+            mapped,
+        )) orelse {
+            log.debug("Zig semantic current {t} uri={s} " ++
+                "result=null reason=zls_range_null " ++
+                "map_ns={} zls_ns={} elapsed_ns={}", .{
                 route,
                 zy_uri,
                 map_ns,
@@ -1733,26 +2141,29 @@ const Middleware = struct {
         };
         const zls_ns = elapsedNs(middleware.io, zls_start);
         const filter_translate_start = logStart(middleware.io);
-        const current_range_tokens = middleware.translateSemanticTokenRangeForDocumentFiltered(
-            arena,
-            doc,
-            range_result.data,
-            zig_range,
-            current_zy_range,
-        ) catch |err| switch (err) {
-            error.UnexpectedResponse => {
-                log.debug("Zig semantic current {t} uri={s} result=null reason=range_translate_unexpected map_ns={} zls_ns={} filter_translate_ns={} elapsed_ns={}", .{
-                    route,
-                    zy_uri,
-                    map_ns,
-                    zls_ns,
-                    elapsedNs(middleware.io, filter_translate_start),
-                    elapsedNs(middleware.io, start),
-                });
-                return error.RequestFailed;
-            },
-            else => return err,
-        };
+        const current_range_tokens =
+            middleware.translateSemanticTokenRangeForDocumentFiltered(
+                arena,
+                doc,
+                range_result.data,
+                zig_range,
+                current_zy_range,
+            ) catch |err| switch (err) {
+                error.UnexpectedResponse => {
+                    log.debug("Zig semantic current {t} uri={s} " ++
+                        "result=null reason=range_translate_unexpected " ++
+                        "map_ns={} zls_ns={} filter_translate_ns={} elapsed_ns={}", .{
+                        route,
+                        zy_uri,
+                        map_ns,
+                        zls_ns,
+                        elapsedNs(middleware.io, filter_translate_start),
+                        elapsedNs(middleware.io, start),
+                    });
+                    return error.RequestFailed;
+                },
+                else => return err,
+            };
         const filter_translate_ns = elapsedNs(middleware.io, filter_translate_start);
         const rebuild_start = logStart(middleware.io);
         var rebuilt = try rebuildSemanticTokensFromRange(
@@ -1765,9 +2176,18 @@ const Middleware = struct {
         errdefer rebuilt.deinit(middleware.allocator);
         const rebuild_ns = elapsedNs(middleware.io, rebuild_start);
         const store_start = logStart(middleware.io);
-        _ = try middleware.replaceSemanticTokensCurrentOwned(zy_uri, doc, rebuilt.data, rebuilt.index);
+        _ = try middleware.replaceSemanticTokensCurrentOwned(
+            zy_uri,
+            doc,
+            rebuilt.data,
+            rebuilt.index,
+        );
         const store_ns = elapsedNs(middleware.io, store_start);
-        log.debug("Zig semantic current {t} uri={s} zig_ranges={} zig_start={}:{} zig_end={}:{} zls_tokens={} scanned_tokens={} translated_tokens={} map_ns={} zls_ns={} filter_translate_ns={} rebuild_ns={} store_ns={} elapsed_ns={}", .{
+        log.debug("Zig semantic current {t} uri={s} " ++
+            "zig_ranges={} zig_start={}:{} zig_end={}:{} " ++
+            "zls_tokens={} scanned_tokens={} translated_tokens={} " ++
+            "map_ns={} zls_ns={} filter_translate_ns={} " ++
+            "rebuild_ns={} store_ns={} elapsed_ns={}", .{
             route,
             zy_uri,
             dirty_zig_ranges.len,
@@ -1796,14 +2216,28 @@ const Middleware = struct {
     ) Error!void {
         const start = logStart(middleware.io);
         const dirty = maybe_dirty orelse
-            (try semanticDirtyRangeFromDiff(middleware.allocator, current.zy_text, doc.zy_text));
+            (try semanticDirtyRangeFromDiff(
+                middleware.allocator,
+                current.zy_text,
+                doc.zy_text,
+            ));
         const current_zy_data = if (dirty) |range|
-            try rebuildSemanticTokenDataWithoutZigChange(middleware.allocator, current.zy_index, range)
+            try rebuildSemanticTokenDataWithoutZigChange(
+                middleware.allocator,
+                current.zy_index,
+                range,
+            )
         else
             try middleware.allocator.dupe(u32, current.zy_data);
         errdefer middleware.allocator.free(current_zy_data);
-        _ = try middleware.replaceSemanticTokensCurrentOwned(zy_uri, doc, current_zy_data, null);
-        log.debug("Zig semantic current update_no_zig_change uri={s} token_count={} elapsed_ns={}", .{
+        _ = try middleware.replaceSemanticTokensCurrentOwned(
+            zy_uri,
+            doc,
+            current_zy_data,
+            null,
+        );
+        log.debug("Zig semantic current update_no_zig_change uri={s} " ++
+            "token_count={} elapsed_ns={}", .{
             zy_uri,
             current_zy_data.len / 5,
             elapsedNs(middleware.io, start),
@@ -1855,13 +2289,13 @@ const Middleware = struct {
 
     fn aliasCodeBlockRenameEdits(
         middleware: *Middleware,
-        arena: std.mem.Allocator,
+        arena: Allocator,
         zy_uri: []const u8,
         alias_name: []const u8,
         new_name: []const u8,
-        zy_ranges: []const ts.Range,
-        offset_encoding: lsp.offsets.Encoding,
-    ) Error!?[]const types.TextEdit {
+        zy_ranges: []const TsRange,
+        offset_encoding: Encoding,
+    ) Error!?[]const TextEdit {
         const start = logStart(middleware.io);
         log.debug("Zig alias rename <- uri={s} ranges={} alias_len={} new_name_len={}", .{
             zy_uri,
@@ -1870,14 +2304,15 @@ const Middleware = struct {
             new_name.len,
         });
         const doc = try middleware.documentReady(zy_uri);
-        var edits: std.ArrayList(types.TextEdit) = .empty;
+        var edits: ArrayList(TextEdit) = .empty;
         errdefer edits.deinit(arena);
-        var seen_starts: std.AutoHashMapUnmanaged(usize, void) = .empty;
+        var seen_starts: AutoHashMapUnmanaged(usize, void) = .empty;
         defer seen_starts.deinit(arena);
 
         for (zy_ranges) |zy_range| {
             const span_index = doc.code_map.indexForZyRange(zy_range) orelse {
-                log.debug("Zig alias rename -> uri={s} result=null reason=unmapped_zy_range elapsed_ns={}", .{
+                log.debug("Zig alias rename -> uri={s} " ++
+                    "result=null reason=unmapped_zy_range elapsed_ns={}", .{
                     zy_uri,
                     elapsedNs(middleware.io, start),
                 });
@@ -1917,20 +2352,20 @@ const Middleware = struct {
 
     fn request(
         middleware: *Middleware,
-        arena: std.mem.Allocator,
+        arena: Allocator,
         comptime method: []const u8,
-        params: lsp.ParamsType(method),
-    ) Error!lsp.ResultType(method) {
+        params: ParamsType(method),
+    ) Error!ResultType(method) {
         try middleware.drainPendingZlsUpdates();
         return try middleware.requestZlsLocked(arena, method, params);
     }
 
     fn requestZlsLocked(
         middleware: *Middleware,
-        arena: std.mem.Allocator,
+        arena: Allocator,
         comptime method: []const u8,
-        params: lsp.ParamsType(method),
-    ) Error!lsp.ResultType(method) {
+        params: ParamsType(method),
+    ) Error!ResultType(method) {
         middleware.zls_mutex.lockUncancelable(middleware.io);
         defer middleware.zls_mutex.unlock(middleware.io);
 
@@ -1946,7 +2381,8 @@ const Middleware = struct {
     }
 
     fn processCapturedZlsMessages(middleware: *Middleware) Error!void {
-        const messages = try middleware.zls_library.drainCapturedMessages(middleware.allocator);
+        const messages =
+            try middleware.zls_library.drainCapturedMessages(middleware.allocator);
         defer middleware.allocator.free(messages);
 
         for (messages) |json_message| {
@@ -1960,7 +2396,8 @@ const Middleware = struct {
 
     fn documentReady(middleware: *Middleware, zy_uri: []const u8) Error!*ZigDocument {
         try middleware.drainPendingZlsUpdates();
-        const state = middleware.documents.getPtr(zy_uri) orelse return error.MissingZigDocument;
+        const state = middleware.documents.getPtr(zy_uri) orelse
+            return error.MissingZigDocument;
         const doc = state.currentGeneration() orelse return error.MissingZigDocument;
         if (doc.generation_error != null) return error.RequestFailed;
         return doc;
@@ -1977,12 +2414,18 @@ const Middleware = struct {
 
     fn handleZlsDiagnostics(
         middleware: *Middleware,
-        params_value: ?std.json.Value,
+        params_value: ?Value,
     ) Error!?PublishedDiagnostics {
         const value = params_value orelse return null;
-        const parsed = try std.json.parseFromValue(types.PublishDiagnosticsParams, middleware.allocator, value, .{
-            .ignore_unknown_fields = true,
-        });
+        const parsed =
+            try std.json.parseFromValue(
+                PublishDiagnosticsParams,
+                middleware.allocator,
+                value,
+                .{
+                    .ignore_unknown_fields = true,
+                },
+            );
         defer parsed.deinit();
 
         const params = parsed.value;
@@ -1990,15 +2433,21 @@ const Middleware = struct {
         defer middleware.documents_mutex.unlock(middleware.io);
 
         const state = middleware.documentForZigUri(params.uri) orelse {
-            log.debug("ZLS diagnostics ignored uri={s} reason=unknown_zig_uri count={}", .{
+            log.debug("ZLS diagnostics ignored uri={s} " ++
+                "reason=unknown_zig_uri count={}", .{
                 params.uri,
                 params.diagnostics.len,
             });
             return null;
         };
         const doc = state.currentForVersion(params.version) orelse {
-            const current_version = if (state.current) |current| current.version else null;
-            log.debug("ZLS diagnostics ignored uri={s} reason=stale_or_ambiguous_version zls_version={?} current_version={?} count={}", .{
+            const current_version = if (state.current) |current|
+                current.version
+            else
+                null;
+            log.debug("ZLS diagnostics ignored uri={s} " ++
+                "reason=stale_or_ambiguous_version " ++
+                "zls_version={?} current_version={?} count={}", .{
                 params.uri,
                 params.version,
                 current_version,
@@ -2008,7 +2457,8 @@ const Middleware = struct {
         };
 
         if (params.version == null and state.in_flight_version != null) {
-            log.debug("ZLS diagnostics ignored uri={s} reason=null_version_in_flight current_version={} count={}", .{
+            log.debug("ZLS diagnostics ignored uri={s} " ++
+                "reason=null_version_in_flight current_version={} count={}", .{
                 params.uri,
                 doc.version,
                 params.diagnostics.len,
@@ -2017,9 +2467,15 @@ const Middleware = struct {
         }
 
         freeStoredDiagnostics(middleware.allocator, doc.zls_diagnostics);
-        doc.zls_diagnostics = try translateZlsDiagnostics(middleware.allocator, doc, params.diagnostics);
+        doc.zls_diagnostics = try translateZlsDiagnostics(
+            middleware.allocator,
+            doc,
+            params.diagnostics,
+        );
         doc.zls_diagnostics_version = params.version orelse doc.version;
-        log.debug("ZLS diagnostics stored zy_uri={s} zig_uri={s} zls_version={?} current_version={} zls_count={} translated_count={}", .{
+        log.debug("ZLS diagnostics stored zy_uri={s} zig_uri={s} " ++
+            "zls_version={?} current_version={} " ++
+            "zls_count={} translated_count={}", .{
             doc.zy_uri,
             doc.zig_uri,
             params.version,
@@ -2029,7 +2485,8 @@ const Middleware = struct {
         });
         for (doc.zls_diagnostics, 0..) |diagnostic, index| {
             if (index >= 3) break;
-            log.debug("ZLS diagnostic detail zy_uri={s} index={} range={any} severity={?} message={s}", .{
+            log.debug("ZLS diagnostic detail zy_uri={s} " ++
+                "index={} range={any} severity={?} message={s}", .{
                 doc.zy_uri,
                 index,
                 diagnostic.range,
@@ -2045,9 +2502,15 @@ const Middleware = struct {
 
     fn handleZlsMessage(middleware: *Middleware, json_message: []u8) Error!bool {
         log.debug("ZLS read message bytes={}", .{json_message.len});
-        const parsed = try std.json.parseFromSlice(lsp.JsonRPCMessage, middleware.allocator, json_message, .{
-            .ignore_unknown_fields = true,
-        });
+        const parsed =
+            try std.json.parseFromSlice(
+                JsonRPCMessage,
+                middleware.allocator,
+                json_message,
+                .{
+                    .ignore_unknown_fields = true,
+                },
+            );
         defer parsed.deinit();
 
         switch (parsed.value) {
@@ -2062,14 +2525,21 @@ const Middleware = struct {
                     "workspace/semanticTokens/refresh",
                 ))
                     .semantic_tokens
-                else if (std.mem.eql(u8, zls_request.method, "workspace/inlayHint/refresh"))
+                else if (std.mem.eql(
+                    u8,
+                    zls_request.method,
+                    "workspace/inlayHint/refresh",
+                ))
                     .inlay_hints
                 else
                     null;
                 if (refresh_kind) |kind| {
                     log.debug("ZLS refresh request method={s}", .{zls_request.method});
                     if (middleware.refresh_context) |context| {
-                        if (middleware.refresh_publisher) |publisher| publisher(context, kind);
+                        if (middleware.refresh_publisher) |publisher| publisher(
+                            context,
+                            kind,
+                        );
                     }
                 } else {
                     log.debug("ZLS ignored request method={s}", .{zls_request.method});
@@ -2077,15 +2547,27 @@ const Middleware = struct {
                 return false;
             },
             .notification => |notification| {
-                if (std.mem.eql(u8, notification.method, "textDocument/publishDiagnostics")) {
-                    if (try middleware.handleZlsDiagnostics(notification.params)) |published| {
+                if (std.mem.eql(
+                    u8,
+                    notification.method,
+                    "textDocument/publishDiagnostics",
+                )) {
+                    const diagnostics =
+                        try middleware.handleZlsDiagnostics(notification.params);
+                    if (diagnostics) |published| {
                         defer middleware.allocator.free(published.zy_uri);
                         middleware.documents_mutex.lockUncancelable(middleware.io);
                         defer middleware.documents_mutex.unlock(middleware.io);
-                        try middleware.publishDiagnosticsLocked(published.zy_uri, published.version);
+                        try middleware.publishDiagnosticsLocked(
+                            published.zy_uri,
+                            published.version,
+                        );
                     }
                 } else {
-                    log.debug("ZLS ignored notification method={s}", .{notification.method});
+                    log.debug(
+                        "ZLS ignored notification method={s}",
+                        .{notification.method},
+                    );
                 }
                 return false;
             },
@@ -2093,18 +2575,20 @@ const Middleware = struct {
     }
 };
 
+/// URI and version of the last published grammar diagnostics.
 const PublishedDiagnostics = struct {
     zy_uri: []u8,
     version: i32,
 };
 
+/// Errors returned by this module.
 pub const Error =
     OOM ||
-    std.process.SpawnError ||
-    std.process.Child.WaitError ||
-    std.process.RunError ||
+    SpawnError ||
+    Child.WaitError ||
+    RunError ||
     ZlsAdapter.Error ||
-    lsp.Transport.WriteError ||
+    Transport.WriteError ||
     JsonParseError ||
     error{
         ChildProcessFailed,
@@ -2117,6 +2601,7 @@ pub const Error =
 const max_pending_zls_updates = 64;
 const ZlsUpdateWorkerFuture = std.Io.Future(void);
 
+/// Owned generated-text update queued for ZLS synchronization.
 const ZlsChangeUpdate = struct {
     zig_uri: []u8,
     version: i32,
@@ -2124,12 +2609,13 @@ const ZlsChangeUpdate = struct {
     zig_text: []u8,
     sequence: usize,
 
-    fn deinit(update: *ZlsChangeUpdate, allocator: std.mem.Allocator) void {
+    fn deinit(update: *ZlsChangeUpdate, allocator: Allocator) void {
         allocator.free(update.zig_uri);
         allocator.free(update.zig_text);
     }
 };
 
+/// Generated Zig text, source mapping, and diagnostics for one grammar version.
 const ZigDocument = struct {
     generation_id: usize,
     zy_uri: []u8,
@@ -2139,14 +2625,14 @@ const ZigDocument = struct {
     zig_text: []u8,
     code_map: CodeMap,
     generation_error: ?[]u8,
-    grammar_diagnostics: []types.Diagnostic,
-    zls_diagnostics: []types.Diagnostic,
+    grammar_diagnostics: []Diagnostic,
+    zls_diagnostics: []Diagnostic,
     zls_diagnostics_version: ?i32,
     version: i32,
-    conflict_diagnostics: []types.Diagnostic = &.{},
+    conflict_diagnostics: []Diagnostic = &.{},
     conflict_attempted: bool = false,
 
-    fn deinit(doc: *ZigDocument, allocator: std.mem.Allocator) void {
+    fn deinit(doc: *ZigDocument, allocator: Allocator) void {
         allocator.free(doc.zy_uri);
         allocator.free(doc.zy_path);
         allocator.free(doc.zy_text);
@@ -2160,6 +2646,7 @@ const ZigDocument = struct {
     }
 };
 
+/// Synchronization state and semantic token history for a grammar document.
 const DocumentState = struct {
     conflict_queued: bool = false,
     current: ?ZigDocument,
@@ -2169,7 +2656,7 @@ const DocumentState = struct {
     zls_synced_generation_id: ?usize,
     code_map_spare: CodeMap,
     semantic_tokens_current: ?SemanticTokenCollection,
-    semantic_tokens: std.ArrayListUnmanaged(SemanticTokensSnapshot),
+    semantic_tokens: ArrayListUnmanaged(SemanticTokensSnapshot),
     next_semantic_tokens_result_id: usize,
 
     fn currentGeneration(state: *DocumentState) ?*ZigDocument {
@@ -2187,22 +2674,27 @@ const DocumentState = struct {
         return current;
     }
 
-    fn deinit(state: *DocumentState, allocator: std.mem.Allocator) void {
+    fn deinit(state: *DocumentState, allocator: Allocator) void {
         if (state.current) |*current| current.deinit(allocator);
         state.code_map_spare.deinit(allocator);
-        if (state.semantic_tokens_current) |*semantic_tokens_current| semantic_tokens_current.deinit(allocator);
-        for (state.semantic_tokens.items) |*semantic_tokens| semantic_tokens.deinit(allocator);
+        if (state.semantic_tokens_current) |*semantic_tokens_current| {
+            semantic_tokens_current.deinit(allocator);
+        }
+        for (state.semantic_tokens.items) |*semantic_tokens| {
+            semantic_tokens.deinit(allocator);
+        }
         state.semantic_tokens.deinit(allocator);
     }
 };
 
+/// Owned grammar snapshot used by asynchronous conflict analysis.
 const ConflictJob = struct {
     uri: []u8,
     path: []u8,
     text: []u8,
     generation_id: usize,
 
-    fn init(allocator: std.mem.Allocator, doc: *const ZigDocument) OOM!ConflictJob {
+    fn init(allocator: Allocator, doc: *const ZigDocument) OOM!ConflictJob {
         const uri = try allocator.dupe(u8, doc.zy_uri);
         errdefer allocator.free(uri);
         const path = try allocator.dupe(u8, doc.zy_path);
@@ -2215,13 +2707,14 @@ const ConflictJob = struct {
         };
     }
 
-    fn deinit(job: *ConflictJob, allocator: std.mem.Allocator) void {
+    fn deinit(job: *ConflictJob, allocator: Allocator) void {
         allocator.free(job.uri);
         allocator.free(job.path);
         allocator.free(job.text);
     }
 };
 
+/// Source snapshots and translated semantic tokens for one version.
 const SemanticTokenCollection = struct {
     version: i32,
     zy_text: []u8,
@@ -2230,7 +2723,7 @@ const SemanticTokenCollection = struct {
     zy_index: []AbsoluteSemanticToken,
 
     fn initOwned(
-        allocator: std.mem.Allocator,
+        allocator: Allocator,
         version: i32,
         zy_text: []const u8,
         zig_text: []const u8,
@@ -2250,7 +2743,7 @@ const SemanticTokenCollection = struct {
     }
 
     fn initOwnedWithIndex(
-        allocator: std.mem.Allocator,
+        allocator: Allocator,
         version: i32,
         zy_text: []const u8,
         zig_text: []const u8,
@@ -2270,7 +2763,7 @@ const SemanticTokenCollection = struct {
         };
     }
 
-    fn deinit(collection: *SemanticTokenCollection, allocator: std.mem.Allocator) void {
+    fn deinit(collection: *SemanticTokenCollection, allocator: Allocator) void {
         allocator.free(collection.zy_text);
         allocator.free(collection.zig_text);
         allocator.free(collection.zy_data);
@@ -2278,11 +2771,12 @@ const SemanticTokenCollection = struct {
     }
 };
 
+/// A previous semantic token result retained for delta requests.
 const SemanticTokensSnapshot = struct {
     zy_result_id: []u8,
     zy_data: []u32,
 
-    fn deinit(snapshot: *SemanticTokensSnapshot, allocator: std.mem.Allocator) void {
+    fn deinit(snapshot: *SemanticTokensSnapshot, allocator: Allocator) void {
         allocator.free(snapshot.zy_result_id);
         allocator.free(snapshot.zy_data);
     }
@@ -2290,10 +2784,11 @@ const SemanticTokensSnapshot = struct {
 
 pub const disabled: ZigMiddleware = .{ .mode = .disabled };
 
+/// Initialize the state and its required resources.
 pub fn init(
     io: std.Io,
-    allocator: std.mem.Allocator,
-    environ_map: *const std.process.Environ.Map,
+    allocator: Allocator,
+    environ_map: *const Environ.Map,
 ) Error!ZigMiddleware {
     return initImpl(io, allocator, environ_map) catch |err| switch (err) {
         error.OutOfMemory => return err,
@@ -2306,15 +2801,18 @@ pub fn init(
 
 fn initImpl(
     io: std.Io,
-    allocator: std.mem.Allocator,
-    environ_map: *const std.process.Environ.Map,
+    allocator: Allocator,
+    environ_map: *const Environ.Map,
 ) Error!ZigMiddleware {
     log.info("Starting ZLS middleware", .{});
     try checkZitron(allocator, io);
 
     var zls_library = try ZlsAdapter.initFromEnvironmentMap(io, allocator, environ_map);
     errdefer zls_library.deinit();
-    const zls_completion_triggers = try dupeStringSlices(allocator, zls_library.completionTriggerCharacters());
+    const zls_completion_triggers = try dupeStringSlices(
+        allocator,
+        zls_library.completionTriggerCharacters(),
+    );
     errdefer freeStringSlices(allocator, zls_completion_triggers);
 
     const mware = try allocator.create(Middleware);
@@ -2332,11 +2830,19 @@ fn initImpl(
         .next_generation_id = 1,
     };
     mware.zls_updates = .init(&mware.zls_update_buffer);
-    mware.zls_update_worker = std.Io.concurrent(io, Middleware.runZlsUpdateWorker, .{mware}) catch |err| blk: {
+    mware.zls_update_worker = std.Io.concurrent(
+        io,
+        Middleware.runZlsUpdateWorker,
+        .{mware},
+    ) catch |err| blk: {
         log.debug("ZLS update worker unavailable reason={}", .{err});
         break :blk null;
     };
-    mware.conflict_worker = std.Io.concurrent(io, Middleware.runConflictWorker, .{mware}) catch |err| blk: {
+    mware.conflict_worker = std.Io.concurrent(
+        io,
+        Middleware.runConflictWorker,
+        .{mware},
+    ) catch |err| blk: {
         log.warn("Conflict explanation worker unavailable: {}", .{err});
         break :blk null;
     };
@@ -2344,6 +2850,7 @@ fn initImpl(
     return .{ .mode = .{ .enabled = mware } };
 }
 
+/// Release resources owned by this value.
 pub fn deinit(middleware: *ZigMiddleware) void {
     switch (middleware.mode) {
         .disabled => {},
@@ -2354,6 +2861,7 @@ pub fn deinit(middleware: *ZigMiddleware) void {
     }
 }
 
+/// Return the characters that trigger completion requests.
 pub fn completionTriggerCharacters(middleware: *const ZigMiddleware) ?[]const []const u8 {
     return switch (middleware.mode) {
         .disabled => null,
@@ -2361,12 +2869,13 @@ pub fn completionTriggerCharacters(middleware: *const ZigMiddleware) ?[]const []
     };
 }
 
+/// Synchronize the grammar document and its generated Zig source.
 pub fn syncDocument(
     middleware: *ZigMiddleware,
     uri: []const u8,
     version: i32,
     zy_text: []const u8,
-    zy_root: ts.Node,
+    zy_root: Node,
 ) Error!void {
     switch (middleware.mode) {
         .disabled => {},
@@ -2374,6 +2883,7 @@ pub fn syncDocument(
     }
 }
 
+/// Close the document and release its cached state.
 pub fn closeDocument(middleware: *ZigMiddleware, uri: []const u8) void {
     switch (middleware.mode) {
         .disabled => {},
@@ -2381,10 +2891,11 @@ pub fn closeDocument(middleware: *ZigMiddleware, uri: []const u8) void {
     }
 }
 
+/// Forward watched-file changes to the Zig language server.
 pub fn didChangeWatchedFiles(
     middleware: *ZigMiddleware,
-    arena: std.mem.Allocator,
-    params: types.DidChangeWatchedFilesParams,
+    arena: Allocator,
+    params: DidChangeWatchedFilesParams,
 ) Error!void {
     switch (middleware.mode) {
         .disabled => {},
@@ -2393,7 +2904,11 @@ pub fn didChangeWatchedFiles(
 }
 
 /// Invalidates reports before attempting to apply a client's document edits.
-pub fn invalidateDiagnostics(middleware: *ZigMiddleware, uri: []const u8, version: i32) void {
+pub fn invalidateDiagnostics(
+    middleware: *ZigMiddleware,
+    uri: []const u8,
+    version: i32,
+) void {
     switch (middleware.mode) {
         .disabled => {},
         .enabled => |mware| {
@@ -2408,6 +2923,7 @@ pub fn invalidateDiagnostics(middleware: *ZigMiddleware, uri: []const u8, versio
     }
 }
 
+/// Set the callback used to publish translated diagnostics.
 pub fn setDiagnosticsPublisher(
     middleware: *ZigMiddleware,
     context: *anyopaque,
@@ -2422,6 +2938,7 @@ pub fn setDiagnosticsPublisher(
     }
 }
 
+/// Set the callback used to request client feature refreshes.
 pub fn setRefreshPublisher(
     middleware: *ZigMiddleware,
     context: *anyopaque,
@@ -2436,12 +2953,13 @@ pub fn setRefreshPublisher(
     }
 }
 
+/// Forward the hover request through the generated Zig document.
 pub fn forwardHover(
     middleware: *ZigMiddleware,
-    arena: std.mem.Allocator,
+    arena: Allocator,
     zy_uri: []const u8,
-    params: types.HoverParams,
-) Error!?types.Hover {
+    params: HoverParams,
+) Error!?Hover {
     return switch (middleware.mode) {
         .disabled => null,
         .enabled => |mware| mware.forwardHover(arena, zy_uri, params) catch |err| {
@@ -2451,12 +2969,13 @@ pub fn forwardHover(
     };
 }
 
+/// Forward the definition request through the generated Zig document.
 pub fn forwardDefinition(
     middleware: *ZigMiddleware,
-    arena: std.mem.Allocator,
+    arena: Allocator,
     zy_uri: []const u8,
-    params: types.DefinitionParams,
-) Error!lsp.ResultType("textDocument/definition") {
+    params: DefinitionParams,
+) Error!ResultType("textDocument/definition") {
     return switch (middleware.mode) {
         .disabled => null,
         .enabled => |mware| mware.forwardDefinition(arena, zy_uri, params) catch |err| {
@@ -2466,27 +2985,33 @@ pub fn forwardDefinition(
     };
 }
 
+/// Forward the type definition request through the generated Zig document.
 pub fn forwardTypeDefinition(
     middleware: *ZigMiddleware,
-    arena: std.mem.Allocator,
+    arena: Allocator,
     zy_uri: []const u8,
-    params: types.TypeDefinitionParams,
-) Error!lsp.ResultType("textDocument/typeDefinition") {
+    params: TypeDefinitionParams,
+) Error!ResultType("textDocument/typeDefinition") {
     return switch (middleware.mode) {
         .disabled => null,
-        .enabled => |mware| mware.forwardTypeDefinition(arena, zy_uri, params) catch |err| {
+        .enabled => |mware| mware.forwardTypeDefinition(
+            arena,
+            zy_uri,
+            params,
+        ) catch |err| {
             try suppressForwardRequestFailure("type definition", zy_uri, err);
             return null;
         },
     };
 }
 
+/// Forward the declaration request through the generated Zig document.
 pub fn forwardDeclaration(
     middleware: *ZigMiddleware,
-    arena: std.mem.Allocator,
+    arena: Allocator,
     zy_uri: []const u8,
-    params: types.DeclarationParams,
-) Error!lsp.ResultType("textDocument/declaration") {
+    params: DeclarationParams,
+) Error!ResultType("textDocument/declaration") {
     return switch (middleware.mode) {
         .disabled => null,
         .enabled => |mware| mware.forwardDeclaration(arena, zy_uri, params) catch |err| {
@@ -2496,11 +3021,12 @@ pub fn forwardDeclaration(
     };
 }
 
+/// Forward the references request through the generated Zig document.
 pub fn forwardReferences(
     middleware: *ZigMiddleware,
-    arena: std.mem.Allocator,
+    arena: Allocator,
     zy_uri: []const u8,
-    params: types.ReferenceParams,
+    params: ReferenceParams,
 ) Error!ForwardReferencesResult {
     return switch (middleware.mode) {
         .disabled => .{ .references = null, .enum_member = null },
@@ -2511,9 +3037,10 @@ pub fn forwardReferences(
     };
 }
 
+/// Find references to a grammar’s generated terminal enum.
 pub fn terminalEnumReferences(
     middleware: *ZigMiddleware,
-    arena: std.mem.Allocator,
+    arena: Allocator,
     zy_uri: []const u8,
     enum_name: []const u8,
     terminal_name: []const u8,
@@ -2534,27 +3061,33 @@ pub fn terminalEnumReferences(
     };
 }
 
+/// Forward the document highlight request through the generated Zig document.
 pub fn forwardDocumentHighlight(
     middleware: *ZigMiddleware,
-    arena: std.mem.Allocator,
+    arena: Allocator,
     zy_uri: []const u8,
-    params: types.DocumentHighlightParams,
-) Error!lsp.ResultType("textDocument/documentHighlight") {
+    params: DocumentHighlightParams,
+) Error!ResultType("textDocument/documentHighlight") {
     return switch (middleware.mode) {
         .disabled => null,
-        .enabled => |mware| mware.forwardDocumentHighlight(arena, zy_uri, params) catch |err| {
+        .enabled => |mware| mware.forwardDocumentHighlight(
+            arena,
+            zy_uri,
+            params,
+        ) catch |err| {
             try suppressForwardRequestFailure("documentHighlight", zy_uri, err);
             return null;
         },
     };
 }
 
+/// Forward the completion request through the generated Zig document.
 pub fn forwardCompletion(
     middleware: *ZigMiddleware,
-    arena: std.mem.Allocator,
+    arena: Allocator,
     zy_uri: []const u8,
-    params: types.CompletionParams,
-) Error!lsp.ResultType("textDocument/completion") {
+    params: CompletionParams,
+) Error!ResultType("textDocument/completion") {
     return switch (middleware.mode) {
         .disabled => null,
         .enabled => |mware| mware.forwardCompletion(arena, zy_uri, params) catch |err| {
@@ -2564,27 +3097,33 @@ pub fn forwardCompletion(
     };
 }
 
+/// Forward the signature help request through the generated Zig document.
 pub fn forwardSignatureHelp(
     middleware: *ZigMiddleware,
-    arena: std.mem.Allocator,
+    arena: Allocator,
     zy_uri: []const u8,
-    params: types.SignatureHelpParams,
-) Error!lsp.ResultType("textDocument/signatureHelp") {
+    params: SignatureHelpParams,
+) Error!ResultType("textDocument/signatureHelp") {
     return switch (middleware.mode) {
         .disabled => null,
-        .enabled => |mware| mware.forwardSignatureHelp(arena, zy_uri, params) catch |err| {
+        .enabled => |mware| mware.forwardSignatureHelp(
+            arena,
+            zy_uri,
+            params,
+        ) catch |err| {
             try suppressForwardRequestFailure("signatureHelp", zy_uri, err);
             return null;
         },
     };
 }
 
+/// Forward the inlay hint request through the generated Zig document.
 pub fn forwardInlayHint(
     middleware: *ZigMiddleware,
-    arena: std.mem.Allocator,
+    arena: Allocator,
     zy_uri: []const u8,
-    params: types.InlayHintParams,
-) Error!lsp.ResultType("textDocument/inlayHint") {
+    params: InlayHintParams,
+) Error!ResultType("textDocument/inlayHint") {
     return switch (middleware.mode) {
         .disabled => null,
         .enabled => |mware| mware.forwardInlayHint(arena, zy_uri, params) catch |err| {
@@ -2594,11 +3133,12 @@ pub fn forwardInlayHint(
     };
 }
 
+/// Forward the document symbols request through the generated Zig document.
 pub fn forwardDocumentSymbols(
     middleware: *ZigMiddleware,
-    arena: std.mem.Allocator,
+    arena: Allocator,
     zy_uri: []const u8,
-) Error!?[]const types.DocumentSymbol {
+) Error!?[]const DocumentSymbol {
     return switch (middleware.mode) {
         .disabled => null,
         .enabled => |mware| mware.forwardDocumentSymbols(arena, zy_uri) catch |err| {
@@ -2608,57 +3148,73 @@ pub fn forwardDocumentSymbols(
     };
 }
 
+/// Forward the semantic tokens full request through the generated Zig document.
 pub fn forwardSemanticTokensFull(
     middleware: *ZigMiddleware,
-    arena: std.mem.Allocator,
+    arena: Allocator,
     zy_uri: []const u8,
-    params: types.SemanticTokensParams,
-) Error!lsp.ResultType("textDocument/semanticTokens/full") {
+    params: SemanticTokensParams,
+) Error!ResultType("textDocument/semanticTokens/full") {
     return switch (middleware.mode) {
         .disabled => null,
-        .enabled => |mware| mware.forwardSemanticTokensFull(arena, zy_uri, params) catch |err| {
+        .enabled => |mware| mware.forwardSemanticTokensFull(
+            arena,
+            zy_uri,
+            params,
+        ) catch |err| {
             try suppressForwardRequestFailure("semanticTokens/full", zy_uri, err);
             return null;
         },
     };
 }
 
+/// Forward the semantic tokens full delta request through the generated Zig document.
 pub fn forwardSemanticTokensFullDelta(
     middleware: *ZigMiddleware,
-    arena: std.mem.Allocator,
+    arena: Allocator,
     zy_uri: []const u8,
-    params: types.SemanticTokensDeltaParams,
-) Error!lsp.ResultType("textDocument/semanticTokens/full/delta") {
+    params: SemanticTokensDeltaParams,
+) Error!ResultType("textDocument/semanticTokens/full/delta") {
     return switch (middleware.mode) {
         .disabled => null,
-        .enabled => |mware| mware.forwardSemanticTokensFullDelta(arena, zy_uri, params) catch |err| {
+        .enabled => |mware| mware.forwardSemanticTokensFullDelta(
+            arena,
+            zy_uri,
+            params,
+        ) catch |err| {
             try suppressForwardRequestFailure("semanticTokens/full/delta", zy_uri, err);
             return null;
         },
     };
 }
 
+/// Forward the semantic tokens range request through the generated Zig document.
 pub fn forwardSemanticTokensRange(
     middleware: *ZigMiddleware,
-    arena: std.mem.Allocator,
+    arena: Allocator,
     zy_uri: []const u8,
-    params: types.SemanticTokensRangeParams,
-) Error!lsp.ResultType("textDocument/semanticTokens/range") {
+    params: SemanticTokensRangeParams,
+) Error!ResultType("textDocument/semanticTokens/range") {
     return switch (middleware.mode) {
         .disabled => null,
-        .enabled => |mware| mware.forwardSemanticTokensRange(arena, zy_uri, params) catch |err| {
+        .enabled => |mware| mware.forwardSemanticTokensRange(
+            arena,
+            zy_uri,
+            params,
+        ) catch |err| {
             try suppressForwardRequestFailure("semanticTokens/range", zy_uri, err);
             return null;
         },
     };
 }
 
+/// Forward the rename request through the generated Zig document.
 pub fn forwardRename(
     middleware: *ZigMiddleware,
-    arena: std.mem.Allocator,
+    arena: Allocator,
     zy_uri: []const u8,
-    params: types.RenameParams,
-) Error!lsp.ResultType("textDocument/rename") {
+    params: RenameParams,
+) Error!ResultType("textDocument/rename") {
     return switch (middleware.mode) {
         .disabled => null,
         .enabled => |mware| mware.forwardRename(arena, zy_uri, params) catch |err| {
@@ -2668,15 +3224,16 @@ pub fn forwardRename(
     };
 }
 
+/// Collect rename edits for aliases used in embedded Zig code.
 pub fn aliasCodeBlockRenameEdits(
     middleware: *ZigMiddleware,
-    arena: std.mem.Allocator,
+    arena: Allocator,
     zy_uri: []const u8,
     alias_name: []const u8,
     new_name: []const u8,
-    zy_ranges: []const ts.Range,
-    offset_encoding: lsp.offsets.Encoding,
-) Error!?[]const types.TextEdit {
+    zy_ranges: []const TsRange,
+    offset_encoding: Encoding,
+) Error!?[]const TextEdit {
     return switch (middleware.mode) {
         .disabled => &.{},
         .enabled => |mware| mware.aliasCodeBlockRenameEdits(
@@ -2693,21 +3250,28 @@ pub fn aliasCodeBlockRenameEdits(
     };
 }
 
-fn suppressForwardRequestFailure(comptime operation: []const u8, zy_uri: []const u8, err: Error) Error!void {
+fn suppressForwardRequestFailure(
+    comptime operation: []const u8,
+    zy_uri: []const u8,
+    err: Error,
+) Error!void {
     switch (err) {
-        error.RequestFailed => log.debug("Zig forward {s} -> uri={s} result=null reason=request_failed", .{
-            operation,
-            zy_uri,
-        }),
+        error.RequestFailed => log.debug(
+            "Zig forward {s} -> uri={s} result=null reason=request_failed",
+            .{
+                operation,
+                zy_uri,
+            },
+        ),
         else => return err,
     }
 }
 
-fn zitronOutputFailedWithoutStdout(term: std.process.Child.Term, stdout_len: usize) bool {
+fn zitronOutputFailedWithoutStdout(term: Child.Term, stdout_len: usize) bool {
     return zitronTermFailed(term) and stdout_len == 0;
 }
 
-fn zitronTermFailed(term: std.process.Child.Term) bool {
+fn zitronTermFailed(term: Child.Term) bool {
     return switch (term) {
         .exited => |code| code != 0,
         else => true,
@@ -2715,12 +3279,15 @@ fn zitronTermFailed(term: std.process.Child.Term) bool {
 }
 
 fn enumMemberIdentityFromHover(
-    hover: types.Hover,
+    hover: Hover,
     zig_uri: []const u8,
     zig_text: []const u8,
 ) ?EnumMemberIdentity {
     var markdown = switch (hover.contents) {
-        .markup_content => |content| if (content.kind == .markdown) content.value else return null,
+        .markup_content => |content| if (content.kind == .markdown)
+            content.value
+        else
+            return null,
         .marked_string, .marked_strings => return null,
     };
     const definition = nextZigMarkdownBlock(&markdown) orelse return null;
@@ -2732,7 +3299,11 @@ fn enumMemberIdentityFromHover(
     if (!std.zig.isValidId(enum_name)) return null;
 
     const terminal_name = enumMemberNameFromDefinition(definition) orelse return null;
-    const enum_line_number = referencedTypeLine(markdown, enum_name, zig_uri) orelse return null;
+    const enum_line_number = referencedTypeLine(
+        markdown,
+        enum_name,
+        zig_uri,
+    ) orelse return null;
     const enum_line = lineAtOneBased(zig_text, enum_line_number) orelse return null;
     if (!isNamedEnumDeclarationLine(enum_line, enum_name)) return null;
     return .{ .enum_name = enum_name, .member_name = terminal_name };
@@ -2742,7 +3313,11 @@ fn nextZigMarkdownBlock(markdown: *[]const u8) ?[]const u8 {
     const prefix = "```zig\n";
     const start_rel = std.mem.indexOf(u8, markdown.*, prefix) orelse return null;
     const content_start = start_rel + prefix.len;
-    const end_rel = std.mem.indexOf(u8, markdown.*[content_start..], "\n```") orelse return null;
+    const end_rel = std.mem.indexOf(
+        u8,
+        markdown.*[content_start..],
+        "\n```",
+    ) orelse return null;
     const content_end = content_start + end_rel;
     const result = markdown.*[content_start..content_end];
     markdown.* = markdown.*[content_end + "\n```".len ..];
@@ -2758,7 +3333,8 @@ fn enumMemberNameFromDefinition(definition: []const u8) ?[]const u8 {
 
     var name_end: usize = 0;
     while (name_end < definition.len and
-        (std.ascii.isAlphanumeric(definition[name_end]) or definition[name_end] == '_')) : (name_end += 1)
+        (std.ascii.isAlphanumeric(definition[name_end]) or
+            definition[name_end] == '_')) : (name_end += 1)
     {}
     if (name_end == 0) return null;
 
@@ -2789,7 +3365,11 @@ fn enumMemberDefinitionSuffixValid(suffix: []const u8) bool {
         std.mem.startsWith(u8, suffix, " = ");
 }
 
-fn referencedTypeLine(markdown: []const u8, enum_name: []const u8, zig_uri: []const u8) ?u32 {
+fn referencedTypeLine(
+    markdown: []const u8,
+    enum_name: []const u8,
+    zig_uri: []const u8,
+) ?u32 {
     var cursor: usize = 0;
     while (std.mem.indexOfScalar(u8, markdown[cursor..], '[')) |open_rel| {
         const label_start = cursor + open_rel + 1;
@@ -2833,7 +3413,7 @@ fn tokenEnumMemberPosition(
     zig_text: []const u8,
     enum_name: []const u8,
     terminal_name: []const u8,
-) ?types.Position {
+) ?Position {
     const quoted_terminal = terminal_name.len >= 2 and
         terminal_name[0] == '"' and
         terminal_name[terminal_name.len - 1] == '"';
@@ -2861,7 +3441,8 @@ fn tokenEnumMemberPosition(
         }
         if (!std.mem.startsWith(u8, candidate, terminal_name)) continue;
         const suffix = candidate[terminal_name.len..];
-        if (suffix.len == 0 or (suffix[0] != ',' and suffix[0] != ' ' and suffix[0] != '=')) continue;
+        if (suffix.len == 0 or (suffix[0] != ',' and suffix[0] != ' ' and
+            suffix[0] != '=')) continue;
         return .{
             .line = line_number,
             .character = @intCast(trimmed.ptr - line.ptr),
@@ -2870,8 +3451,8 @@ fn tokenEnumMemberPosition(
     return null;
 }
 
-fn parseZitronDiagnostics(allocator: std.mem.Allocator, stderr: []const u8) OOM![]types.Diagnostic {
-    var diagnostics: std.ArrayList(types.Diagnostic) = .empty;
+fn parseZitronDiagnostics(allocator: Allocator, stderr: []const u8) OOM![]Diagnostic {
+    var diagnostics: ArrayList(Diagnostic) = .empty;
     errdefer {
         for (diagnostics.items) |diagnostic| freeStoredDiagnostic(allocator, diagnostic);
         diagnostics.deinit(allocator);
@@ -2890,14 +3471,25 @@ fn parseZitronDiagnostics(allocator: std.mem.Allocator, stderr: []const u8) OOM!
     return diagnostics.toOwnedSlice(allocator);
 }
 
-fn parseZitronDiagnosticLine(allocator: std.mem.Allocator, line: []const u8) OOM!?types.Diagnostic {
-    if (conflictSummaryCount(line) != null) return try makeZitronDiagnostic(allocator, 0, line);
+fn parseZitronDiagnosticLine(allocator: Allocator, line: []const u8) OOM!?Diagnostic {
+    if (conflictSummaryCount(line) != null) {
+        return try makeZitronDiagnostic(allocator, 0, line);
+    }
     const path_end = std.mem.indexOfScalar(u8, line, ':') orelse return null;
     const line_start = path_end + 1;
-    const line_end = std.mem.indexOfScalarPos(u8, line, line_start, ':') orelse return null;
+    const line_end = std.mem.indexOfScalarPos(
+        u8,
+        line,
+        line_start,
+        ':',
+    ) orelse return null;
     if (line_start == line_end) return null;
 
-    const one_based_line = std.fmt.parseUnsigned(u32, line[line_start..line_end], 10) catch return null;
+    const one_based_line = std.fmt.parseUnsigned(
+        u32,
+        line[line_start..line_end],
+        10,
+    ) catch return null;
     const zero_based_line = if (one_based_line == 0) 0 else one_based_line - 1;
     var message = line[line_end + 1 ..];
     if (std.mem.startsWith(u8, message, " ")) message = message[1..];
@@ -2906,7 +3498,11 @@ fn parseZitronDiagnosticLine(allocator: std.mem.Allocator, line: []const u8) OOM
     return try makeZitronDiagnostic(allocator, zero_based_line, message);
 }
 
-fn makeZitronDiagnostic(allocator: std.mem.Allocator, line: u32, message: []const u8) OOM!types.Diagnostic {
+fn makeZitronDiagnostic(
+    allocator: Allocator,
+    line: u32,
+    message: []const u8,
+) OOM!Diagnostic {
     const zy = try allocator.dupe(u8, "zitron");
     errdefer allocator.free(zy);
     return .{
@@ -2923,24 +3519,33 @@ fn makeZitronDiagnostic(allocator: std.mem.Allocator, line: u32, message: []cons
 fn conflictSummaryCount(line: []const u8) ?u32 {
     const suffix = " parsing conflicts";
     if (!std.mem.endsWith(u8, line, suffix)) return null;
-    const count = std.fmt.parseUnsigned(u32, line[0 .. line.len - suffix.len], 10) catch return null;
+    const count = std.fmt.parseUnsigned(
+        u32,
+        line[0 .. line.len - suffix.len],
+        10,
+    ) catch return null;
     return if (count > 0) count else null;
 }
 
-fn hasConflictSummary(diagnostics: []const types.Diagnostic) bool {
+fn hasConflictSummary(diagnostics: []const Diagnostic) bool {
     for (diagnostics) |diagnostic| {
         if (conflictSummaryCount(diagnosticMessage(diagnostic)) != null) return true;
     }
     return false;
 }
 
-fn parseConflictDiagnostics(allocator: std.mem.Allocator, stderr: []const u8, path: []const u8, source: []const u8) OOM![]types.Diagnostic {
-    var diagnostics: std.ArrayList(types.Diagnostic) = .empty;
+fn parseConflictDiagnostics(
+    allocator: Allocator,
+    stderr: []const u8,
+    path: []const u8,
+    source: []const u8,
+) OOM![]Diagnostic {
+    var diagnostics: ArrayList(Diagnostic) = .empty;
     errdefer {
         for (diagnostics.items) |diagnostic| freeStoredDiagnostic(allocator, diagnostic);
         diagnostics.deinit(allocator);
     }
-    var seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    var seen: AutoHashMapUnmanaged(u32, void) = .empty;
     defer seen.deinit(allocator);
     const line_count = std.mem.count(u8, source, "\n") + 1;
     var lines = std.mem.splitScalar(u8, stderr, '\n');
@@ -2960,18 +3565,28 @@ fn parseConflictDiagnostics(allocator: std.mem.Allocator, stderr: []const u8, pa
         seen.clearRetainingCapacity();
         var rules = std.mem.splitScalar(u8, message, '\n');
         while (rules.next()) |rule| {
-            if (!std.mem.startsWith(u8, rule, "  shift  (") and !std.mem.startsWith(u8, rule, "  reduce (")) continue;
+            if (!std.mem.startsWith(u8, rule, "  shift  (") and
+                !std.mem.startsWith(u8, rule, "  reduce (")) continue;
             const location_start = "  reduce (".len;
             const location_end = std.mem.lastIndexOf(u8, rule, ", rule ") orelse continue;
             if (location_end <= location_start) continue;
             const location = rule[location_start..location_end];
-            const separator = std.mem.lastIndexOfScalar(u8, location, ':') orelse continue;
+            const separator = std.mem.lastIndexOfScalar(u8, location, ':') orelse
+                continue;
             if (!std.mem.eql(u8, location[0..separator], path)) continue;
-            const one_based = std.fmt.parseUnsigned(u32, location[separator + 1 ..], 10) catch continue;
+            const one_based = std.fmt.parseUnsigned(
+                u32,
+                location[separator + 1 ..],
+                10,
+            ) catch continue;
             if (one_based == 0 or one_based > line_count) continue;
             const entry = try seen.getOrPut(allocator, one_based);
             if (entry.found_existing) continue;
-            const diagnostic = try makeZitronDiagnostic(allocator, one_based - 1, message);
+            const diagnostic = try makeZitronDiagnostic(
+                allocator,
+                one_based - 1,
+                message,
+            );
             errdefer freeStoredDiagnostic(allocator, diagnostic);
             try diagnostics.append(allocator, diagnostic);
         }
@@ -2979,20 +3594,20 @@ fn parseConflictDiagnostics(allocator: std.mem.Allocator, stderr: []const u8, pa
     return diagnostics.toOwnedSlice(allocator);
 }
 
-fn freeStoredDiagnostics(allocator: std.mem.Allocator, diagnostics: []const types.Diagnostic) void {
+fn freeStoredDiagnostics(allocator: Allocator, diagnostics: []const Diagnostic) void {
     if (diagnostics.len == 0) return;
     for (diagnostics) |diagnostic| freeStoredDiagnostic(allocator, diagnostic);
     allocator.free(diagnostics);
 }
 
-fn diagnosticMessage(diagnostic: types.Diagnostic) []const u8 {
+fn diagnosticMessage(diagnostic: Diagnostic) []const u8 {
     return switch (diagnostic.message) {
         .string => |message| message,
         .markup_content => |message| message.value,
     };
 }
 
-fn freeStoredDiagnostic(allocator: std.mem.Allocator, diagnostic: types.Diagnostic) void {
+fn freeStoredDiagnostic(allocator: Allocator, diagnostic: Diagnostic) void {
     allocator.free(diagnosticMessage(diagnostic));
     if (diagnostic.source) |zy| allocator.free(zy);
     if (diagnostic.code) |code| switch (code) {
@@ -3004,11 +3619,11 @@ fn freeStoredDiagnostic(allocator: std.mem.Allocator, diagnostic: types.Diagnost
 }
 
 fn translateZlsDiagnostics(
-    allocator: std.mem.Allocator,
+    allocator: Allocator,
     doc: *ZigDocument,
-    diagnostics: []const types.Diagnostic,
-) OOM![]types.Diagnostic {
-    var translated: std.ArrayList(types.Diagnostic) = .empty;
+    diagnostics: []const Diagnostic,
+) OOM![]Diagnostic {
+    var translated: ArrayList(Diagnostic) = .empty;
     errdefer {
         for (translated.items) |diagnostic| freeStoredDiagnostic(allocator, diagnostic);
         translated.deinit(allocator);
@@ -3036,17 +3651,22 @@ fn translateZlsDiagnostics(
 }
 
 fn cloneStoredDiagnostic(
-    allocator: std.mem.Allocator,
-    diagnostic: types.Diagnostic,
-    range: types.Range,
+    allocator: Allocator,
+    diagnostic: Diagnostic,
+    range: Range,
     fallback_source: []const u8,
-) OOM!types.Diagnostic {
-    var stored: types.Diagnostic = .{
+) OOM!Diagnostic {
+    var stored: Diagnostic = .{
         .range = range,
         .severity = diagnostic.severity,
         .message = switch (diagnostic.message) {
             .string => |message| .{ .string = try allocator.dupe(u8, message) },
-            .markup_content => |message| .{ .markup_content = .{ .kind = message.kind, .value = try allocator.dupe(u8, message.value) } },
+            .markup_content => |message| .{
+                .markup_content = .{
+                    .kind = message.kind,
+                    .value = try allocator.dupe(u8, message.value),
+                },
+            },
         },
         .source = null,
     };
@@ -3058,12 +3678,12 @@ fn cloneStoredDiagnostic(
         stored.codeDescription = .{ .href = try allocator.dupe(u8, description.href) };
     }
     if (diagnostic.tags) |tags| {
-        stored.tags = try allocator.dupe(types.Diagnostic.Tag, tags);
+        stored.tags = try allocator.dupe(Diagnostic.Tag, tags);
     }
     return stored;
 }
 
-fn cloneDiagnosticCode(allocator: std.mem.Allocator, code: ?types.ID) OOM!?types.ID {
+fn cloneDiagnosticCode(allocator: Allocator, code: ?types.ID) OOM!?types.ID {
     const value = code orelse return null;
     return switch (value) {
         .number => |number| .{ .number = number },
@@ -3072,24 +3692,50 @@ fn cloneDiagnosticCode(allocator: std.mem.Allocator, code: ?types.ID) OOM!?types
 }
 
 test "stored diagnostics own string and markup messages" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, testDiagnosticMessages, .{});
+    try std.testing.checkAllAllocationFailures(
+        std.testing.allocator,
+        testDiagnosticMessages,
+        .{},
+    );
 }
 
-fn testDiagnosticMessages(allocator: std.mem.Allocator) !void {
-    const Message = @FieldType(types.Diagnostic, "message");
+fn testDiagnosticMessages(allocator: Allocator) !void {
+    const Message = @FieldType(Diagnostic, "message");
     for ([_]Message{
         .{ .string = "diagnostic" },
         .{ .markup_content = .{ .kind = .markdown, .value = "**diagnostic**" } },
     }) |message| {
-        const diagnostic: types.Diagnostic = .{
-            .range = .{ .start = .{ .line = 0, .character = 0 }, .end = .{ .line = 0, .character = 1 } },
+        const diagnostic: Diagnostic = .{
+            .range = .{
+                .start = .{
+                    .line = 0,
+                    .character = 0,
+                },
+                .end = .{
+                    .line = 0,
+                    .character = 1,
+                },
+            },
             .message = message,
         };
-        const stored = try cloneStoredDiagnostic(allocator, diagnostic, diagnostic.range, "zls");
+        const stored = try cloneStoredDiagnostic(
+            allocator,
+            diagnostic,
+            diagnostic.range,
+            "zls",
+        );
         defer freeStoredDiagnostic(allocator, stored);
-        try std.testing.expectEqual(std.meta.activeTag(message), std.meta.activeTag(stored.message));
-        try std.testing.expectEqualStrings(diagnosticMessage(diagnostic), diagnosticMessage(stored));
-        try std.testing.expect(diagnosticMessage(diagnostic).ptr != diagnosticMessage(stored).ptr);
+        try std.testing.expectEqual(
+            std.meta.activeTag(message),
+            std.meta.activeTag(stored.message),
+        );
+        try std.testing.expectEqualStrings(
+            diagnosticMessage(diagnostic),
+            diagnosticMessage(stored),
+        );
+        try std.testing.expect(
+            diagnosticMessage(diagnostic).ptr != diagnosticMessage(stored).ptr,
+        );
     }
 }
 
@@ -3106,18 +3752,18 @@ pub const CodeMap = struct {
 
     /// Zig spans are stored in Zig-line order, which is the order encountered
     /// while scanning the translated Zig file.
-    zig_span: std.ArrayList(ZigSpan),
+    zig_span: ArrayList(ZigSpan),
     /// Zy ranges for the zig spans.  Indexes are kept in lockstep with
     /// `zig_span`, but the range retains exact tree-sitter byte and point data.
-    zy_range: std.ArrayList(ts.Range),
+    zy_range: ArrayList(TsRange),
     /// Whether a span came from a direct `%code`/`%include` shortcut.
-    fast_column_mapping: std.ArrayList(bool),
+    fast_column_mapping: ArrayList(bool),
     /// Indexes into `zig_span` and `zy_range`, sorted by zy-line order for zy -> zig
     /// lookups. The buffer is retained across updates.
-    zy_order: std.ArrayList(usize),
+    zy_order: ArrayList(usize),
     /// Source `zig_code` nodes in tree order, retained to resolve generated
     /// `#line` directives by binary search during the next update.
-    zy_code_span: std.ArrayList(ZigCodeSpan),
+    zy_code_span: ArrayList(ZigCodeSpan),
     translators: SpanTranslators,
 
     /// Half-open byte range in either the zy or zig text.
@@ -3126,13 +3772,15 @@ pub const CodeMap = struct {
         end: usize,
     };
 
+    /// A replacement range and its inserted text.
     pub const Mutation = struct {
-        zy: types.Range,
-        zig: types.Range,
+        zy: Range,
+        zig: Range,
     };
 
+    /// A translated position or an unmapped source boundary.
     pub const TranslatedPosition = union(enum) {
-        shared: types.Position,
+        shared: Position,
         mutant: Mutation,
     };
 
@@ -3162,20 +3810,20 @@ pub const CodeMap = struct {
         }
 
         /// Compares a zy line against this half-open span.
-        fn orderZy(span: ZigSpan, line: u32) std.math.Order {
+        fn orderZy(span: ZigSpan, line: u32) Order {
             if (line < span.zy_line) return .lt;
             if (line < span.zyEnd()) return .eq;
             return .gt;
         }
 
         /// Compares a zig line against this half-open span.
-        fn orderZig(span: ZigSpan, line: u32) std.math.Order {
+        fn orderZig(span: ZigSpan, line: u32) Order {
             if (line < span.zig_line) return .lt;
             if (line < span.zigEnd()) return .eq;
             return .gt;
         }
 
-        fn zyPositionToZig(span: ZigSpan, position: types.Position) types.Position {
+        fn zyPositionToZig(span: ZigSpan, position: Position) Position {
             const line_delta = position.line -| span.zy_line;
             return .{
                 .line = span.zig_line + line_delta,
@@ -3183,7 +3831,7 @@ pub const CodeMap = struct {
             };
         }
 
-        fn zigPositionToZy(span: ZigSpan, position: types.Position) types.Position {
+        fn zigPositionToZy(span: ZigSpan, position: Position) Position {
             return .{
                 .line = span.zy_line + (position.line - span.zig_line),
                 .character = position.character,
@@ -3191,17 +3839,18 @@ pub const CodeMap = struct {
         }
     };
 
+    /// Source span currently being translated.
     const ActiveSpan = struct {
         zig_span: ZigSpan,
-        zy_range: ts.Range,
+        zy_range: TsRange,
         fast_column_mapping: bool,
     };
 
     /// Rebuilds the map from Zitron `#line` markers.
     pub fn update(
         map: *CodeMap,
-        allocator: std.mem.Allocator,
-        zy_root: ts.Node,
+        allocator: Allocator,
+        zy_root: Node,
         zy_text: []const u8,
         zig_text: []u8,
         zy_path: []const u8,
@@ -3219,7 +3868,7 @@ pub const CodeMap = struct {
     }
 
     /// Frees the reusable span and index buffers.
-    pub fn deinit(map: *CodeMap, allocator: std.mem.Allocator) void {
+    pub fn deinit(map: *CodeMap, allocator: Allocator) void {
         map.zig_span.deinit(allocator);
         map.zy_range.deinit(allocator);
         map.fast_column_mapping.deinit(allocator);
@@ -3231,7 +3880,7 @@ pub const CodeMap = struct {
 
     /// Translates a zy position to zig coordinates by finding the
     /// earliest span that contains the zy line and preserving the column.
-    pub fn zyPositionToZig(map: *const CodeMap, position: types.Position) ?types.Position {
+    pub fn zyPositionToZig(map: *const CodeMap, position: Position) ?Position {
         const zy_order_index = map.findZyIndex(position.line) orelse return null;
         const span_index = map.zy_order.items[zy_order_index];
         return map.zyPositionToZigInSpan(span_index, position);
@@ -3239,22 +3888,30 @@ pub const CodeMap = struct {
 
     /// Translates a zig position back to zy coordinates by finding the
     /// zig-order span containing the zig line and preserving column.
-    pub fn zigPositionToZy(map: *const CodeMap, position: types.Position) ?types.Position {
+    pub fn zigPositionToZy(map: *const CodeMap, position: Position) ?Position {
         const span_index = map.findZigIndex(position.line) orelse return null;
         return map.zigPositionToZyInSpan(span_index, position);
     }
 
-    fn zySpanIndexForPosition(map: *const CodeMap, position: types.Position) ?usize {
+    fn zySpanIndexForPosition(map: *const CodeMap, position: Position) ?usize {
         const zy_order_index = map.findZyIndex(position.line) orelse return null;
         return map.zy_order.items[zy_order_index];
     }
 
-    fn zyPositionToZigInSpan(map: *const CodeMap, span_index: usize, position: types.Position) types.Position {
+    fn zyPositionToZigInSpan(
+        map: *const CodeMap,
+        span_index: usize,
+        position: Position,
+    ) Position {
         const span = map.zig_span.items[span_index];
         return span.zyPositionToZig(position);
     }
 
-    fn zigPositionToZyInSpan(map: *const CodeMap, span_index: usize, position: types.Position) types.Position {
+    fn zigPositionToZyInSpan(
+        map: *const CodeMap,
+        span_index: usize,
+        position: Position,
+    ) Position {
         const span = map.zig_span.items[span_index];
         return span.zigPositionToZy(position);
     }
@@ -3263,12 +3920,13 @@ pub const CodeMap = struct {
         map: *const CodeMap,
         span_index: usize,
         zy_text: []const u8,
-        position: types.Position,
-    ) types.Position {
+        position: Position,
+    ) Position {
         const span = map.zig_span.items[span_index];
         var translated = span.zyPositionToZig(position);
         if (map.fast_column_mapping.items[span_index] and position.line == span.zy_line) {
-            translated.character = translated.character -| map.fastFirstLineZyColumn(span_index, zy_text);
+            translated.character =
+                translated.character -| map.fastFirstLineZyColumn(span_index, zy_text);
         }
         return translated;
     }
@@ -3277,17 +3935,23 @@ pub const CodeMap = struct {
         map: *const CodeMap,
         span_index: usize,
         zy_text: []const u8,
-        position: types.Position,
-    ) types.Position {
+        position: Position,
+    ) Position {
         const span = map.zig_span.items[span_index];
         var translated = span.zigPositionToZy(position);
-        if (map.fast_column_mapping.items[span_index] and position.line == span.zig_line) {
+        if (map.fast_column_mapping.items[span_index] and
+            position.line == span.zig_line)
+        {
             translated.character += map.fastFirstLineZyColumn(span_index, zy_text);
         }
         return translated;
     }
 
-    fn fastFirstLineZyColumn(map: *const CodeMap, span_index: usize, zy_text: []const u8) u32 {
+    fn fastFirstLineZyColumn(
+        map: *const CodeMap,
+        span_index: usize,
+        zy_text: []const u8,
+    ) u32 {
         const range = map.zy_range.items[span_index];
         if (map.zig_span.items[span_index].zy_line != range.start_point.row) return 0;
 
@@ -3318,7 +3982,8 @@ pub const CodeMap = struct {
     fn linePrefixHasFastCodeDirective(prefix: []const u8) bool {
         const open_brace = std.mem.lastIndexOfScalar(u8, prefix, '{') orelse return false;
         const before_brace = std.mem.trim(u8, prefix[0..open_brace], " \t");
-        const name_end = std.mem.indexOfAny(u8, before_brace, " \t") orelse before_brace.len;
+        const name_end = std.mem.indexOfAny(u8, before_brace, " \t") orelse
+            before_brace.len;
         const name = before_brace[0..name_end];
         return std.mem.eql(u8, name, "code") or
             std.mem.eql(u8, name, "include") or
@@ -3329,12 +3994,13 @@ pub const CodeMap = struct {
     /// Translates a zig range only when every zig line in the range is
     /// covered by adjacent mapped spans.  Gaps represent template/zig-only
     /// Zig and cannot be reported as a zy range.
-    pub fn zigRangeToZy(map: *const CodeMap, range: types.Range) OOM!?types.Range {
+    pub fn zigRangeToZy(map: *const CodeMap, range: Range) OOM!?Range {
         var index = map.findZigIndex(range.start.line) orelse return null;
         while (map.zig_span.items[index].orderZig(range.end.line) != .eq) {
             const next_index = index + 1;
             if (next_index >= map.zig_span.items.len) return null;
-            if (map.zig_span.items[next_index].zig_line != map.zig_span.items[index].zigEnd()) return null;
+            if (map.zig_span.items[next_index].zig_line !=
+                map.zig_span.items[index].zigEnd()) return null;
             index = next_index;
         }
 
@@ -3344,10 +4010,13 @@ pub const CodeMap = struct {
         };
     }
 
-    fn zigSpanIndexForRange(map: *const CodeMap, range: types.Range) ?usize {
+    fn zigSpanIndexForRange(map: *const CodeMap, range: Range) ?usize {
         const index = map.findZigIndex(range.start.line) orelse return null;
         const span = map.zig_span.items[index];
-        if (span.orderZig(range.end.line) != .eq and !(range.end.line == span.zigEnd() and range.end.character == 0)) {
+        if (span.orderZig(range.end.line) != .eq and
+            !(range.end.line == span.zigEnd() and
+                range.end.character == 0))
+        {
             return null;
         }
         return index;
@@ -3355,16 +4024,27 @@ pub const CodeMap = struct {
 
     fn spanTranslator(
         map: *CodeMap,
-        allocator: std.mem.Allocator,
+        allocator: Allocator,
         document_version: i32,
         zy_text: []const u8,
         zig_text: []const u8,
         span_index: usize,
     ) OOM!*SpanTranslator {
-        return try map.translators.get(allocator, map, document_version, zy_text, zig_text, span_index);
+        return try map.translators.get(
+            allocator,
+            map,
+            document_version,
+            zy_text,
+            zig_text,
+            span_index,
+        );
     }
 
-    fn reuseTranslatorsFrom(map: *CodeMap, allocator: std.mem.Allocator, previous: *CodeMap) OOM!void {
+    fn reuseTranslatorsFrom(
+        map: *CodeMap,
+        allocator: Allocator,
+        previous: *CodeMap,
+    ) OOM!void {
         try previous.translators.ensureSlots(allocator, map, map.len());
         std.mem.swap(SpanTranslators, &previous.translators, &map.translators);
         map.translators.resetForSpans(allocator, map) catch unreachable;
@@ -3378,7 +4058,7 @@ pub const CodeMap = struct {
     /// lines into zig-order spans.
     fn collectSpans(
         map: *CodeMap,
-        allocator: std.mem.Allocator,
+        allocator: Allocator,
         zig_text: []u8,
         zy_path: []const u8,
     ) OOM!void {
@@ -3388,7 +4068,10 @@ pub const CodeMap = struct {
         var zig_lines = std.mem.splitScalar(u8, zig_text, '\n');
         while (zig_lines.next()) |line| : (zig_line += 1) {
             const line_end = zig_offset + line.len;
-            const next_zig_offset = if (line_end < zig_text.len) line_end + 1 else line_end;
+            const next_zig_offset = if (line_end < zig_text.len)
+                line_end + 1
+            else
+                line_end;
 
             if (parseLineDirective(line)) |directive| {
                 try map.processActiveSpan(allocator, &active_span, zig_line, zig_offset);
@@ -3420,8 +4103,8 @@ pub const CodeMap = struct {
 
     fn collectZigCodeSpans(
         map: *CodeMap,
-        allocator: std.mem.Allocator,
-        zy_root: ts.Node,
+        allocator: Allocator,
+        zy_root: Node,
         zy_text: []const u8,
     ) OOM!void {
         var cursor = zy_root.walk();
@@ -3463,7 +4146,7 @@ pub const CodeMap = struct {
 
     fn processActiveSpan(
         map: *CodeMap,
-        allocator: std.mem.Allocator,
+        allocator: Allocator,
         active_span: *?ActiveSpan,
         end_zig_line: u32,
         end_zig_offset: usize,
@@ -3482,7 +4165,7 @@ pub const CodeMap = struct {
     }
 
     /// Rebuilds the zy-order index over the current span buffer.
-    fn rebuildZyOrder(map: *CodeMap, allocator: std.mem.Allocator) OOM!void {
+    fn rebuildZyOrder(map: *CodeMap, allocator: Allocator) OOM!void {
         try map.zy_order.ensureTotalCapacity(allocator, map.zig_span.items.len);
         for (0..map.zig_span.items.len) |index| {
             try map.zy_order.append(allocator, index);
@@ -3496,9 +4179,11 @@ pub const CodeMap = struct {
         return map.zig_span.items.len;
     }
 
-    fn indexForZyRange(map: *const CodeMap, range: ts.Range) ?usize {
+    fn indexForZyRange(map: *const CodeMap, range: TsRange) ?usize {
         for (map.zy_range.items, 0..) |candidate, index| {
-            if (candidate.start_byte == range.start_byte and candidate.end_byte == range.end_byte) {
+            if (candidate.start_byte == range.start_byte and
+                candidate.end_byte == range.end_byte)
+            {
                 return index;
             }
         }
@@ -3537,7 +4222,7 @@ pub const CodeMap = struct {
         return map.zig_span.items[map.zy_order.items[index]];
     }
 
-    fn firstZyIndexPossiblyIntersecting(map: *const CodeMap, range: types.Range) usize {
+    fn firstZyIndexPossiblyIntersecting(map: *const CodeMap, range: Range) usize {
         var low: usize = 0;
         var high: usize = map.zy_order.items.len;
         while (low < high) {
@@ -3584,9 +4269,10 @@ pub const CodeMap = struct {
     }
 };
 
+/// Translates positions and edits across one source-mapped code span.
 const SpanTranslator = struct {
     zig_span: CodeMap.ZigSpan,
-    zy_range: ts.Range,
+    zy_range: TsRange,
     document_version: i32,
     zy_text: []u8,
     zig_text: []u8,
@@ -3594,11 +4280,13 @@ const SpanTranslator = struct {
     zy_to_zig_cursor: DiffCursor,
     zig_to_zy_cursor: DiffCursor,
 
+    /// An offset mapping or the boundary of an unmapped region.
     const OffsetTranslation = union(enum) {
         shared: usize,
         mutant: CodeMap.Mutation,
     };
 
+    /// Tracks corresponding offsets while traversing text changes.
     const DiffCursor = struct {
         const init: DiffCursor = .{
             .edit_index = 0,
@@ -3611,7 +4299,7 @@ const SpanTranslator = struct {
         zig_cursor: usize,
     };
 
-    fn init(zig_span: CodeMap.ZigSpan, zy_range: ts.Range) SpanTranslator {
+    fn init(zig_span: CodeMap.ZigSpan, zy_range: TsRange) SpanTranslator {
         return .{
             .zig_span = zig_span,
             .zy_range = zy_range,
@@ -3624,13 +4312,17 @@ const SpanTranslator = struct {
         };
     }
 
-    fn updateSpan(translator: *SpanTranslator, zig_span: CodeMap.ZigSpan, zy_range: ts.Range) void {
+    fn updateSpan(
+        translator: *SpanTranslator,
+        zig_span: CodeMap.ZigSpan,
+        zy_range: TsRange,
+    ) void {
         translator.zig_span = zig_span;
         translator.zy_range = zy_range;
         translator.resetCursors();
     }
 
-    fn deinit(translator: *SpanTranslator, allocator: std.mem.Allocator) void {
+    fn deinit(translator: *SpanTranslator, allocator: Allocator) void {
         if (translator.difference) |*difference| difference.deinit(allocator);
         allocator.free(translator.zy_text);
         allocator.free(translator.zig_text);
@@ -3639,7 +4331,7 @@ const SpanTranslator = struct {
 
     fn ensureFresh(
         translator: *SpanTranslator,
-        allocator: std.mem.Allocator,
+        allocator: Allocator,
         current_version: i32,
         zy_doc: []const u8,
         zig_doc: []const u8,
@@ -3647,7 +4339,11 @@ const SpanTranslator = struct {
         if (translator.document_version == current_version) return;
 
         const current_zig = translator.currentZigSlice(zig_doc);
-        if (translator.difference != null and std.mem.eql(u8, translator.zig_text, current_zig)) {
+        if (translator.difference != null and std.mem.eql(
+            u8,
+            translator.zig_text,
+            current_zig,
+        )) {
             translator.document_version = current_version;
             return;
         }
@@ -3657,11 +4353,19 @@ const SpanTranslator = struct {
             translator.difference = null;
         }
 
-        try translator.replaceText(allocator, &translator.zy_text, translator.currentZySlice(zy_doc));
+        try translator.replaceText(
+            allocator,
+            &translator.zy_text,
+            translator.currentZySlice(zy_doc),
+        );
         try translator.replaceText(allocator, &translator.zig_text, current_zig);
 
         var differ: Differ = .default;
-        var difference = try differ.diff(allocator, translator.zy_text, translator.zig_text);
+        var difference = try differ.diff(
+            allocator,
+            translator.zy_text,
+            translator.zig_text,
+        );
         errdefer difference.deinit(allocator);
         translator.difference = difference;
         translator.document_version = current_version;
@@ -3675,7 +4379,7 @@ const SpanTranslator = struct {
 
     fn replaceText(
         translator: *SpanTranslator,
-        allocator: std.mem.Allocator,
+        allocator: Allocator,
         target: *[]u8,
         source: []const u8,
     ) OOM!void {
@@ -3689,11 +4393,18 @@ const SpanTranslator = struct {
         return zy_doc[translator.zy_range.start_byte..translator.zy_range.end_byte];
     }
 
-    fn currentZigSlice(translator: *const SpanTranslator, zig_doc: []const u8) []const u8 {
-        return zig_doc[translator.zig_span.zig_range.start..translator.zig_span.zig_range.end];
+    fn currentZigSlice(
+        translator: *const SpanTranslator,
+        zig_doc: []const u8,
+    ) []const u8 {
+        const range = translator.zig_span.zig_range;
+        return zig_doc[range.start..range.end];
     }
 
-    fn zyPositionToZig(translator: *SpanTranslator, position: types.Position) CodeMap.TranslatedPosition {
+    fn zyPositionToZig(
+        translator: *SpanTranslator,
+        position: Position,
+    ) CodeMap.TranslatedPosition {
         const rel = translator.zyIndexForPosition(position);
         return switch (translator.zyOffsetToZig(rel)) {
             .shared => |zig_rel| .{ .shared = translator.zigPositionForRel(zig_rel) },
@@ -3701,7 +4412,10 @@ const SpanTranslator = struct {
         };
     }
 
-    fn zigPositionToZy(translator: *SpanTranslator, position: types.Position) CodeMap.TranslatedPosition {
+    fn zigPositionToZy(
+        translator: *SpanTranslator,
+        position: Position,
+    ) CodeMap.TranslatedPosition {
         const rel = translator.zigIndexForPosition(position);
         return switch (translator.zigOffsetToZy(rel)) {
             .shared => |zy_rel| .{ .shared = translator.zyPositionForRel(zy_rel) },
@@ -3709,7 +4423,7 @@ const SpanTranslator = struct {
         };
     }
 
-    fn zigRangeToZy(translator: *SpanTranslator, range: types.Range) ?types.Range {
+    fn zigRangeToZy(translator: *SpanTranslator, range: Range) ?Range {
         if (!translator.containsZigPosition(range.start, false) or
             !translator.containsZigPosition(range.end, true))
         {
@@ -3721,20 +4435,29 @@ const SpanTranslator = struct {
         if (!translator.zigIntervalShared(rel_start, rel_end)) return null;
 
         return .{
-            .start = sharedPosition(translator.zigPositionToZy(range.start)) orelse return null,
-            .end = sharedPosition(translator.zigPositionToZy(range.end)) orelse return null,
+            .start = sharedPosition(
+                translator.zigPositionToZy(range.start),
+            ) orelse return null,
+            .end = sharedPosition(
+                translator.zigPositionToZy(range.end),
+            ) orelse return null,
         };
     }
 
-    fn containsZigRange(translator: *const SpanTranslator, range: types.Range) bool {
+    fn containsZigRange(translator: *const SpanTranslator, range: Range) bool {
         return translator.containsZigPosition(range.start, false) and
             translator.containsZigPosition(range.end, true);
     }
 
-    fn containsZigPosition(translator: *const SpanTranslator, position: types.Position, allow_end: bool) bool {
+    fn containsZigPosition(
+        translator: *const SpanTranslator,
+        position: Position,
+        allow_end: bool,
+    ) bool {
         if (position.line < translator.zig_span.zig_line) return false;
         if (position.line > translator.zig_span.zigEnd()) return false;
-        if (position.line == translator.zig_span.zig_line and position.character < translator.zig_span.zig_column) return false;
+        if (position.line == translator.zig_span.zig_line and
+            position.character < translator.zig_span.zig_column) return false;
         if (position.line == translator.zig_span.zigEnd()) {
             return allow_end and position.character == 0;
         }
@@ -3760,7 +4483,10 @@ const SpanTranslator = struct {
                         .zy_cursor = zy_cursor,
                         .zig_cursor = zig_cursor,
                     };
-                    if (rel < zy_end or (rel == zy_end and zy_end == translator.zyLength())) {
+                    if (rel < zy_end or
+                        (rel == zy_end and
+                            zy_end == translator.zyLength()))
+                    {
                         return .{ .shared = zig_cursor + (rel - zy_cursor) };
                     }
                     zy_cursor = zy_end;
@@ -3771,7 +4497,9 @@ const SpanTranslator = struct {
                     const mutation_start_zy = zy_cursor;
                     const mutation_start_zig = zig_cursor;
                     const mutation_start_index = index;
-                    while (index < edits.len and edits[index].operation != .equal) : (index += 1) {
+                    while (index < edits.len and
+                        edits[index].operation != .equal) : (index += 1)
+                    {
                         switch (edits[index].operation) {
                             .delete => zy_cursor += edits[index].text.len,
                             .insert => zig_cursor += edits[index].text.len,
@@ -3806,7 +4534,14 @@ const SpanTranslator = struct {
             }
         }
         if (rel == zy_cursor) return .{ .shared = zig_cursor };
-        return .{ .mutant = translator.zyMutation(0, translator.zyLength(), 0, translator.zigLength()) };
+        return .{
+            .mutant = translator.zyMutation(
+                0,
+                translator.zyLength(),
+                0,
+                translator.zigLength(),
+            ),
+        };
     }
 
     fn zigOffsetToZy(translator: *SpanTranslator, rel: usize) OffsetTranslation {
@@ -3828,7 +4563,10 @@ const SpanTranslator = struct {
                         .zy_cursor = zy_cursor,
                         .zig_cursor = zig_cursor,
                     };
-                    if (rel < zig_end or (rel == zig_end and zig_end == translator.zigLength())) {
+                    if (rel < zig_end or
+                        (rel == zig_end and
+                            zig_end == translator.zigLength()))
+                    {
                         return .{ .shared = zy_cursor + (rel - zig_cursor) };
                     }
                     zy_cursor += edit.text.len;
@@ -3839,7 +4577,9 @@ const SpanTranslator = struct {
                     const mutation_start_zy = zy_cursor;
                     const mutation_start_zig = zig_cursor;
                     const mutation_start_index = index;
-                    while (index < edits.len and edits[index].operation != .equal) : (index += 1) {
+                    while (index < edits.len and
+                        edits[index].operation != .equal) : (index += 1)
+                    {
                         switch (edits[index].operation) {
                             .delete => zy_cursor += edits[index].text.len,
                             .insert => zig_cursor += edits[index].text.len,
@@ -3874,7 +4614,14 @@ const SpanTranslator = struct {
             }
         }
         if (rel == zig_cursor) return .{ .shared = zy_cursor };
-        return .{ .mutant = translator.zyMutation(0, translator.zyLength(), 0, translator.zigLength()) };
+        return .{
+            .mutant = translator.zyMutation(
+                0,
+                translator.zyLength(),
+                0,
+                translator.zigLength(),
+            ),
+        };
     }
 
     fn zigIntervalShared(translator: *SpanTranslator, start: usize, end: usize) bool {
@@ -3911,7 +4658,9 @@ const SpanTranslator = struct {
                     const mutation_start_zy = zy_cursor;
                     const mutation_start_zig = zig_cursor;
                     const mutation_start_index = index;
-                    while (index < edits.len and edits[index].operation != .equal) : (index += 1) {
+                    while (index < edits.len and
+                        edits[index].operation != .equal) : (index += 1)
+                    {
                         switch (edits[index].operation) {
                             .delete => zy_cursor += edits[index].text.len,
                             .insert => zig_cursor += edits[index].text.len,
@@ -3961,54 +4710,84 @@ const SpanTranslator = struct {
         return translator.zig_text.len;
     }
 
-    fn zyIndexForPosition(translator: *const SpanTranslator, position: types.Position) usize {
-        return lsp.offsets.positionToIndex(translator.zy_text, translator.relativeZyPosition(position), .@"utf-8");
+    fn zyIndexForPosition(translator: *const SpanTranslator, position: Position) usize {
+        return lsp.offsets.positionToIndex(
+            translator.zy_text,
+            translator.relativeZyPosition(position),
+            .@"utf-8",
+        );
     }
 
-    fn zigIndexForPosition(translator: *const SpanTranslator, position: types.Position) usize {
-        return lsp.offsets.positionToIndex(translator.zig_text, translator.relativeZigPosition(position), .@"utf-8");
+    fn zigIndexForPosition(translator: *const SpanTranslator, position: Position) usize {
+        return lsp.offsets.positionToIndex(
+            translator.zig_text,
+            translator.relativeZigPosition(position),
+            .@"utf-8",
+        );
     }
 
-    fn relativeZyPosition(translator: *const SpanTranslator, position: types.Position) types.Position {
+    fn relativeZyPosition(
+        translator: *const SpanTranslator,
+        position: Position,
+    ) Position {
         const line = position.line - translator.zy_range.start_point.row;
         return .{
             .line = line,
-            .character = if (line == 0) position.character - translator.zy_range.start_point.column else position.character,
+            .character = if (line == 0)
+                position.character - translator.zy_range.start_point.column
+            else
+                position.character,
         };
     }
 
-    fn relativeZigPosition(translator: *const SpanTranslator, position: types.Position) types.Position {
+    fn relativeZigPosition(
+        translator: *const SpanTranslator,
+        position: Position,
+    ) Position {
         const line = position.line - translator.zig_span.zig_line;
         return .{
             .line = line,
-            .character = if (line == 0) position.character - translator.zig_span.zig_column else position.character,
+            .character = if (line == 0)
+                position.character - translator.zig_span.zig_column
+            else
+                position.character,
         };
     }
 
-    fn zyPositionForRel(translator: *const SpanTranslator, rel: usize) types.Position {
+    fn zyPositionForRel(translator: *const SpanTranslator, rel: usize) Position {
         const relative = lsp.offsets.indexToPosition(translator.zy_text, rel, .@"utf-8");
         return .{
             .line = translator.zy_range.start_point.row + relative.line,
-            .character = if (relative.line == 0) translator.zy_range.start_point.column + relative.character else relative.character,
+            .character = if (relative.line == 0)
+                translator.zy_range.start_point.column + relative.character
+            else
+                relative.character,
         };
     }
 
-    fn zigPositionForRel(translator: *const SpanTranslator, rel: usize) types.Position {
+    fn zigPositionForRel(translator: *const SpanTranslator, rel: usize) Position {
         const relative = lsp.offsets.indexToPosition(translator.zig_text, rel, .@"utf-8");
         return .{
             .line = translator.zig_span.zig_line + relative.line,
-            .character = if (relative.line == 0) translator.zig_span.zig_column + relative.character else relative.character,
+            .character = if (relative.line == 0)
+                translator.zig_span.zig_column + relative.character
+            else
+                relative.character,
         };
     }
 
-    fn zyRangeFromRel(translator: *const SpanTranslator, start: usize, end: usize) types.Range {
+    fn zyRangeFromRel(translator: *const SpanTranslator, start: usize, end: usize) Range {
         return .{
             .start = translator.zyPositionForRel(start),
             .end = translator.zyPositionForRel(end),
         };
     }
 
-    fn zigRangeFromRel(translator: *const SpanTranslator, start: usize, end: usize) types.Range {
+    fn zigRangeFromRel(
+        translator: *const SpanTranslator,
+        start: usize,
+        end: usize,
+    ) Range {
         return .{
             .start = translator.zigPositionForRel(start),
             .end = translator.zigPositionForRel(end),
@@ -4016,14 +4795,15 @@ const SpanTranslator = struct {
     }
 };
 
+/// Source-map translators for the active generated document.
 const SpanTranslators = struct {
     const empty: SpanTranslators = .{ .slots = .empty };
 
-    slots: std.ArrayList(SpanTranslator),
+    slots: ArrayList(SpanTranslator),
 
     fn get(
         cache: *SpanTranslators,
-        allocator: std.mem.Allocator,
+        allocator: Allocator,
         map: *const CodeMap,
         document_version: i32,
         zy_text: []const u8,
@@ -4040,7 +4820,11 @@ const SpanTranslators = struct {
         return &cache.slots.items[span_index];
     }
 
-    fn resetForSpans(cache: *SpanTranslators, allocator: std.mem.Allocator, map: *const CodeMap) OOM!void {
+    fn resetForSpans(
+        cache: *SpanTranslators,
+        allocator: Allocator,
+        map: *const CodeMap,
+    ) OOM!void {
         while (cache.slots.items.len > map.zig_span.items.len) {
             var translator = cache.slots.pop().?;
             translator.deinit(allocator);
@@ -4053,7 +4837,7 @@ const SpanTranslators = struct {
 
     fn ensureSlots(
         cache: *SpanTranslators,
-        allocator: std.mem.Allocator,
+        allocator: Allocator,
         map: *const CodeMap,
         count: usize,
     ) OOM!void {
@@ -4067,14 +4851,14 @@ const SpanTranslators = struct {
         }
     }
 
-    fn reset(cache: *SpanTranslators, allocator: std.mem.Allocator) void {
+    fn reset(cache: *SpanTranslators, allocator: Allocator) void {
         for (cache.slots.items) |*translator| {
             translator.deinit(allocator);
         }
         cache.slots.clearRetainingCapacity();
     }
 
-    fn deinit(cache: *SpanTranslators, allocator: std.mem.Allocator) void {
+    fn deinit(cache: *SpanTranslators, allocator: Allocator) void {
         cache.reset(allocator);
         cache.slots.deinit(allocator);
         cache.* = .empty;
@@ -4093,8 +4877,9 @@ const SpanTranslators = struct {
     }
 };
 
+/// Document snapshot and source mappings used by a forwarded request.
 const RequestTranslationContext = struct {
-    allocator: std.mem.Allocator,
+    allocator: Allocator,
     map: *CodeMap,
     document_version: i32,
     zy_text: []const u8,
@@ -4105,35 +4890,61 @@ const RequestTranslationContext = struct {
         _ = context;
     }
 
-    fn zyPositionToZig(context: *RequestTranslationContext, position: types.Position) OOM!?types.Position {
-        const span_index = context.active_span_index orelse context.map.zySpanIndexForPosition(position) orelse return null;
+    fn zyPositionToZig(
+        context: *RequestTranslationContext,
+        position: Position,
+    ) OOM!?Position {
+        const span_index = context.active_span_index orelse
+            context.map.zySpanIndexForPosition(position) orelse return null;
         return try context.zyPositionToZigInSpan(span_index, position);
     }
 
     fn zyPositionToZigInSpan(
         context: *RequestTranslationContext,
         span_index: usize,
-        position: types.Position,
-    ) OOM!?types.Position {
+        position: Position,
+    ) OOM!?Position {
         if (context.map.fast_column_mapping.items[span_index]) {
-            const zy_index = lsp.offsets.positionToIndex(context.zy_text, position, .@"utf-8");
+            const zy_index = lsp.offsets.positionToIndex(
+                context.zy_text,
+                position,
+                .@"utf-8",
+            );
             const zy_range = context.map.zy_range.items[span_index];
-            if (zy_index < zy_range.start_byte or zy_index > zy_range.end_byte) return null;
-            return context.map.zyPositionToZigInSpanFromText(span_index, context.zy_text, position);
+            if (zy_index < zy_range.start_byte or
+                zy_index > zy_range.end_byte) return null;
+            return context.map.zyPositionToZigInSpanFromText(
+                span_index,
+                context.zy_text,
+                position,
+            );
         }
 
         const translator = try context.translatorForSpanIndex(span_index);
-        const zy_index = lsp.offsets.positionToIndex(context.zy_text, position, .@"utf-8");
-        if (zy_index < translator.zy_range.start_byte or zy_index > translator.zy_range.end_byte) return null;
+        const zy_index = lsp.offsets.positionToIndex(
+            context.zy_text,
+            position,
+            .@"utf-8",
+        );
+        if (zy_index < translator.zy_range.start_byte or
+            zy_index > translator.zy_range.end_byte) return null;
         return sharedPosition(translator.zyPositionToZig(position));
     }
 
-    fn zigRangeToZy(context: *RequestTranslationContext, range: types.Range) OOM!?types.Range {
+    fn zigRangeToZy(context: *RequestTranslationContext, range: Range) OOM!?Range {
         const span_index = context.map.zigSpanIndexForRange(range) orelse return null;
         if (context.map.fast_column_mapping.items[span_index]) {
             return .{
-                .start = context.map.zigPositionToZyInSpanFromText(span_index, context.zy_text, range.start),
-                .end = context.map.zigPositionToZyInSpanFromText(span_index, context.zy_text, range.end),
+                .start = context.map.zigPositionToZyInSpanFromText(
+                    span_index,
+                    context.zy_text,
+                    range.start,
+                ),
+                .end = context.map.zigPositionToZyInSpanFromText(
+                    span_index,
+                    context.zy_text,
+                    range.end,
+                ),
             };
         }
 
@@ -4141,36 +4952,56 @@ const RequestTranslationContext = struct {
         return translator.zigRangeToZy(range);
     }
 
-    fn zigPositionToZy(context: *RequestTranslationContext, position: types.Position) OOM!?types.Position {
+    fn zigPositionToZy(
+        context: *RequestTranslationContext,
+        position: Position,
+    ) OOM!?Position {
         const span_index = context.map.findZigIndex(position.line) orelse return null;
         const span = context.map.zig_span.items[span_index];
         if (position.line == span.zigEnd() and position.character != 0) return null;
         if (context.map.fast_column_mapping.items[span_index]) {
-            return context.map.zigPositionToZyInSpanFromText(span_index, context.zy_text, position);
+            return context.map.zigPositionToZyInSpanFromText(
+                span_index,
+                context.zy_text,
+                position,
+            );
         }
 
-        const translator = try context.translatorForZigPosition(position) orelse return null;
+        const translator = try context.translatorForZigPosition(position) orelse
+            return null;
         return sharedPosition(translator.zigPositionToZy(position));
     }
 
-    fn translatorForZigRange(context: *RequestTranslationContext, range: types.Range) OOM!?*SpanTranslator {
+    fn translatorForZigRange(
+        context: *RequestTranslationContext,
+        range: Range,
+    ) OOM!?*SpanTranslator {
         const span_index = context.map.findZigIndex(range.start.line) orelse return null;
         const span = context.map.zig_span.items[span_index];
-        if (span.orderZig(range.end.line) != .eq and !(range.end.line == span.zigEnd() and range.end.character == 0)) {
+        if (span.orderZig(range.end.line) != .eq and
+            !(range.end.line == span.zigEnd() and
+                range.end.character == 0))
+        {
             return null;
         }
 
         return try context.translatorForSpanIndex(span_index);
     }
 
-    fn translatorForZigPosition(context: *RequestTranslationContext, position: types.Position) OOM!?*SpanTranslator {
+    fn translatorForZigPosition(
+        context: *RequestTranslationContext,
+        position: Position,
+    ) OOM!?*SpanTranslator {
         const span_index = context.map.findZigIndex(position.line) orelse return null;
         const span = context.map.zig_span.items[span_index];
         if (position.line == span.zigEnd() and position.character != 0) return null;
         return try context.translatorForSpanIndex(span_index);
     }
 
-    fn translatorForSpanIndex(context: *RequestTranslationContext, span_index: usize) OOM!*SpanTranslator {
+    fn translatorForSpanIndex(
+        context: *RequestTranslationContext,
+        span_index: usize,
+    ) OOM!*SpanTranslator {
         return try context.map.spanTranslator(
             context.allocator,
             context.document_version,
@@ -4181,11 +5012,12 @@ const RequestTranslationContext = struct {
     }
 };
 
+/// Tracks generated Zig positions while scanning source spans.
 const ZigPositionCursor = struct {
     context: *RequestTranslationContext,
     span_index: ?usize,
 
-    fn zigPositionToZy(cursor: *ZigPositionCursor, position: types.Position) OOM!?types.Position {
+    fn zigPositionToZy(cursor: *ZigPositionCursor, position: Position) OOM!?Position {
         const translator = try cursor.translatorForPosition(position) orelse return null;
         const rel = cursor.zigIndexForPosition(translator, position) orelse return null;
         const translated = translator.zigOffsetToZy(rel);
@@ -4196,17 +5028,21 @@ const ZigPositionCursor = struct {
         return cursor.zyPositionForRel(translator, zy_rel);
     }
 
-    fn zigRangeToZy(cursor: *ZigPositionCursor, range: types.Range) OOM!?types.Range {
-        const translator = try cursor.translatorForPosition(range.start) orelse return null;
+    fn zigRangeToZy(cursor: *ZigPositionCursor, range: Range) OOM!?Range {
+        const translator = try cursor.translatorForPosition(range.start) orelse
+            return null;
         if (!translator.containsZigPosition(range.start, false) or
             !translator.containsZigPosition(range.end, true))
         {
             return null;
         }
 
-        const rel_start = cursor.zigIndexForPosition(translator, range.start) orelse return null;
-        const rel_end = cursor.zigIndexForPosition(translator, range.end) orelse return null;
-        if (rel_end < rel_start or !translator.zigIntervalShared(rel_start, rel_end)) return null;
+        const rel_start = cursor.zigIndexForPosition(translator, range.start) orelse
+            return null;
+        const rel_end = cursor.zigIndexForPosition(translator, range.end) orelse
+            return null;
+        if (rel_end < rel_start or
+            !translator.zigIntervalShared(rel_start, rel_end)) return null;
 
         const start_rel = switch (translator.zigOffsetToZy(rel_start)) {
             .shared => |zy_rel| zy_rel,
@@ -4222,7 +5058,10 @@ const ZigPositionCursor = struct {
         };
     }
 
-    fn translatorForPosition(cursor: *ZigPositionCursor, position: types.Position) OOM!?*SpanTranslator {
+    fn translatorForPosition(
+        cursor: *ZigPositionCursor,
+        position: Position,
+    ) OOM!?*SpanTranslator {
         if (cursor.span_index) |span_index| {
             const span = cursor.context.map.zig_span.items[span_index];
             if (spanContainsZigPosition(span, position)) {
@@ -4231,7 +5070,8 @@ const ZigPositionCursor = struct {
 
             if (position.line >= span.zigEnd()) {
                 var next_index = span_index + 1;
-                while (next_index < cursor.context.map.zig_span.items.len) : (next_index += 1) {
+                const spans = cursor.context.map.zig_span.items;
+                while (next_index < spans.len) : (next_index += 1) {
                     const next_span = cursor.context.map.zig_span.items[next_index];
                     if (position.line < next_span.zig_line) break;
                     if (spanContainsZigPosition(next_span, position)) {
@@ -4242,7 +5082,8 @@ const ZigPositionCursor = struct {
             }
         }
 
-        const span_index = cursor.context.map.findZigIndex(position.line) orelse return null;
+        const span_index = cursor.context.map.findZigIndex(position.line) orelse
+            return null;
         const span = cursor.context.map.zig_span.items[span_index];
         if (!spanContainsZigPosition(span, position)) return null;
         try cursor.resetToSpan(span_index);
@@ -4257,7 +5098,7 @@ const ZigPositionCursor = struct {
     fn zigIndexForPosition(
         cursor: *ZigPositionCursor,
         translator: *const SpanTranslator,
-        position: types.Position,
+        position: Position,
     ) ?usize {
         _ = cursor;
         if (!translator.containsZigPosition(position, true)) return null;
@@ -4269,21 +5110,22 @@ const ZigPositionCursor = struct {
         cursor: *ZigPositionCursor,
         translator: *const SpanTranslator,
         zy_rel: usize,
-    ) types.Position {
+    ) Position {
         _ = cursor;
         return translator.zyPositionForRel(zy_rel);
     }
 
-    fn spanContainsZigPosition(span: CodeMap.ZigSpan, position: types.Position) bool {
+    fn spanContainsZigPosition(span: CodeMap.ZigSpan, position: Position) bool {
         if (position.line < span.zig_line) return false;
         if (position.line > span.zigEnd()) return false;
-        if (position.line == span.zig_line and position.character < span.zig_column) return false;
+        if (position.line == span.zig_line and
+            position.character < span.zig_column) return false;
         if (position.line == span.zigEnd()) return position.character == 0;
         return true;
     }
 };
 
-fn sharedPosition(translated: CodeMap.TranslatedPosition) ?types.Position {
+fn sharedPosition(translated: CodeMap.TranslatedPosition) ?Position {
     return switch (translated) {
         .shared => |position| position,
         .mutant => null,
@@ -4298,7 +5140,7 @@ fn elapsedNs(io: std.Io, start: std.Io.Timestamp) i96 {
     return start.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds();
 }
 
-fn completionResultCount(result: lsp.ResultType("textDocument/completion")) usize {
+fn completionResultCount(result: ResultType("textDocument/completion")) usize {
     const value = result orelse return 0;
     return switch (value) {
         .completion_items => |items| items.len,
@@ -4306,7 +5148,7 @@ fn completionResultCount(result: lsp.ResultType("textDocument/completion")) usiz
     };
 }
 
-fn definitionResultCount(result: lsp.ResultType("textDocument/definition")) usize {
+fn definitionResultCount(result: ResultType("textDocument/definition")) usize {
     const value = result orelse return 0;
     return switch (value) {
         .definition => |definition| switch (definition) {
@@ -4317,7 +5159,7 @@ fn definitionResultCount(result: lsp.ResultType("textDocument/definition")) usiz
     };
 }
 
-fn documentSymbolResultCount(result: lsp.ResultType("textDocument/documentSymbol")) usize {
+fn documentSymbolResultCount(result: ResultType("textDocument/documentSymbol")) usize {
     const value = result orelse return 0;
     return switch (value) {
         .document_symbols => |symbols| symbols.len,
@@ -4325,7 +5167,7 @@ fn documentSymbolResultCount(result: lsp.ResultType("textDocument/documentSymbol
     };
 }
 
-fn workspaceEditCount(edit: types.WorkspaceEdit) usize {
+fn workspaceEditCount(edit: WorkspaceEdit) usize {
     var count: usize = 0;
     if (edit.changes) |changes| {
         var it = changes.map.iterator();
@@ -4344,19 +5186,20 @@ fn workspaceEditCount(edit: types.WorkspaceEdit) usize {
     return count;
 }
 
-fn positionLessThan(lhs: types.Position, rhs: types.Position) bool {
-    return lhs.line < rhs.line or (lhs.line == rhs.line and lhs.character < rhs.character);
+fn positionLessThan(lhs: Position, rhs: Position) bool {
+    return lhs.line < rhs.line or (lhs.line == rhs.line and
+        lhs.character < rhs.character);
 }
 
-fn positionMax(lhs: types.Position, rhs: types.Position) types.Position {
+fn positionMax(lhs: Position, rhs: Position) Position {
     return if (positionLessThan(lhs, rhs)) rhs else lhs;
 }
 
-fn positionMin(lhs: types.Position, rhs: types.Position) types.Position {
+fn positionMin(lhs: Position, rhs: Position) Position {
     return if (positionLessThan(lhs, rhs)) lhs else rhs;
 }
 
-fn rangeIntersection(lhs: types.Range, rhs: types.Range) ?types.Range {
+fn rangeIntersection(lhs: Range, rhs: Range) ?Range {
     const start = positionMax(lhs.start, rhs.start);
     const end = positionMin(lhs.end, rhs.end);
     return if (positionLessThan(start, end)) .{
@@ -4365,7 +5208,7 @@ fn rangeIntersection(lhs: types.Range, rhs: types.Range) ?types.Range {
     } else null;
 }
 
-fn rangeUnion(maybe_lhs: ?types.Range, rhs: types.Range) types.Range {
+fn rangeUnion(maybe_lhs: ?Range, rhs: Range) Range {
     const lhs = maybe_lhs orelse return rhs;
     return .{
         .start = positionMin(lhs.start, rhs.start),
@@ -4373,14 +5216,14 @@ fn rangeUnion(maybe_lhs: ?types.Range, rhs: types.Range) types.Range {
     };
 }
 
-fn rangeLessThan(_: void, lhs: types.Range, rhs: types.Range) bool {
+fn rangeLessThan(_: void, lhs: Range, rhs: Range) bool {
     if (positionLessThan(lhs.start, rhs.start)) return true;
     if (positionLessThan(rhs.start, lhs.start)) return false;
     return positionLessThan(lhs.end, rhs.end);
 }
 
 fn semanticDirtyRangeFromDiff(
-    allocator: std.mem.Allocator,
+    allocator: Allocator,
     previous_zy_text: []const u8,
     current_zy_text: []const u8,
 ) OOM!?SemanticDirtyRange {
@@ -4388,10 +5231,10 @@ fn semanticDirtyRangeFromDiff(
     var difference = try differ.diff(allocator, previous_zy_text, current_zy_text);
     defer difference.deinit(allocator);
 
-    var previous_cursor: types.Position = .{ .line = 0, .character = 0 };
-    var current_cursor: types.Position = .{ .line = 0, .character = 0 };
-    var previous_dirty: ?types.Range = null;
-    var current_dirty: ?types.Range = null;
+    var previous_cursor: Position = .{ .line = 0, .character = 0 };
+    var current_cursor: Position = .{ .line = 0, .character = 0 };
+    var previous_dirty: ?Range = null;
+    var current_dirty: ?Range = null;
 
     var index: usize = 0;
     while (index < difference.edits.items.len) {
@@ -4409,8 +5252,14 @@ fn semanticDirtyRangeFromDiff(
                     const edit = difference.edits.items[index];
                     switch (edit.operation) {
                         .equal => break,
-                        .insert => current_cursor = advanceUtf8Position(current_cursor, edit.text),
-                        .delete => previous_cursor = advanceUtf8Position(previous_cursor, edit.text),
+                        .insert => current_cursor = advanceUtf8Position(
+                            current_cursor,
+                            edit.text,
+                        ),
+                        .delete => previous_cursor = advanceUtf8Position(
+                            previous_cursor,
+                            edit.text,
+                        ),
                     }
                 }
 
@@ -4432,21 +5281,24 @@ fn semanticDirtyRangeFromDiff(
     } else null;
 }
 
-fn fullSemanticDirtyRange(previous_zy_text: []const u8, current_zy_text: []const u8) SemanticDirtyRange {
+fn fullSemanticDirtyRange(
+    previous_zy_text: []const u8,
+    current_zy_text: []const u8,
+) SemanticDirtyRange {
     return .{
         .previous = fullDocumentRange(previous_zy_text),
         .current = fullDocumentRange(current_zy_text),
     };
 }
 
-fn fullDocumentRange(text: []const u8) types.Range {
+fn fullDocumentRange(text: []const u8) Range {
     return .{
         .start = .{ .line = 0, .character = 0 },
         .end = lsp.offsets.indexToPosition(text, text.len, .@"utf-8"),
     };
 }
 
-fn advanceUtf8Position(start_position: types.Position, text: []const u8) types.Position {
+fn advanceUtf8Position(start_position: Position, text: []const u8) Position {
     const relative = lsp.offsets.indexToPosition(text, text.len, .@"utf-8");
     return if (relative.line == 0) .{
         .line = start_position.line,
@@ -4457,7 +5309,7 @@ fn advanceUtf8Position(start_position: types.Position, text: []const u8) types.P
     };
 }
 
-fn expandSemanticDirtyRange(range: types.Range) types.Range {
+fn expandSemanticDirtyRange(range: Range) Range {
     return .{
         .start = .{
             .line = if (range.start.line == 0) 0 else range.start.line - 1,
@@ -4471,13 +5323,13 @@ fn expandSemanticDirtyRange(range: types.Range) types.Range {
 }
 
 fn zyRangeToZigRange(
-    allocator: std.mem.Allocator,
+    allocator: Allocator,
     code_map: *CodeMap,
     document_version: i32,
     zy_text: []const u8,
     zig_text: []const u8,
-    zy_range: types.Range,
-) OOM!?types.Range {
+    zy_range: Range,
+) OOM!?Range {
     var translation_context = RequestTranslationContext{
         .allocator = allocator,
         .map = code_map,
@@ -4488,7 +5340,7 @@ fn zyRangeToZigRange(
     };
     defer translation_context.deinit();
 
-    var mapped_range: ?types.Range = null;
+    var mapped_range: ?Range = null;
     var zy_order_index = code_map.firstZyIndexPossiblyIntersecting(zy_range);
     while (zy_order_index < code_map.zy_order.items.len) : (zy_order_index += 1) {
         const span_index = code_map.zy_order.items[zy_order_index];
@@ -4497,14 +5349,28 @@ fn zyRangeToZigRange(
 
         const request_range = rangeIntersection(zy_range, span_zy_range) orelse continue;
         const zig_range = if (code_map.fast_column_mapping.items[span_index])
-            types.Range{
-                .start = code_map.zyPositionToZigInSpanFromText(span_index, zy_text, request_range.start),
-                .end = code_map.zyPositionToZigInSpanFromText(span_index, zy_text, request_range.end),
+            Range{
+                .start = code_map.zyPositionToZigInSpanFromText(
+                    span_index,
+                    zy_text,
+                    request_range.start,
+                ),
+                .end = code_map.zyPositionToZigInSpanFromText(
+                    span_index,
+                    zy_text,
+                    request_range.end,
+                ),
             }
         else
-            types.Range{
-                .start = (try translation_context.zyPositionToZigInSpan(span_index, request_range.start)) orelse continue,
-                .end = (try translation_context.zyPositionToZigInSpan(span_index, request_range.end)) orelse continue,
+            Range{
+                .start = (try translation_context.zyPositionToZigInSpan(
+                    span_index,
+                    request_range.start,
+                )) orelse continue,
+                .end = (try translation_context.zyPositionToZigInSpan(
+                    span_index,
+                    request_range.end,
+                )) orelse continue,
             };
         mapped_range = rangeUnion(mapped_range, zig_range);
     }
@@ -4512,13 +5378,13 @@ fn zyRangeToZigRange(
 }
 
 fn zyRangeToSortedZigRanges(
-    allocator: std.mem.Allocator,
+    allocator: Allocator,
     code_map: *CodeMap,
     document_version: i32,
     zy_text: []const u8,
     zig_text: []const u8,
-    zy_range: types.Range,
-) OOM![]types.Range {
+    zy_range: Range,
+) OOM![]Range {
     var translation_context = RequestTranslationContext{
         .allocator = allocator,
         .map = code_map,
@@ -4543,7 +5409,7 @@ fn zyRangeToSortedZigRanges(
         }
     }
 
-    var ranges: std.ArrayList(types.Range) = .empty;
+    var ranges: ArrayList(Range) = .empty;
     errdefer ranges.deinit(allocator);
 
     for (dirty_spans, 0..) |dirty_span, span_index| {
@@ -4554,14 +5420,28 @@ fn zyRangeToSortedZigRanges(
         const zig_range = if (rangeContainsRange(zy_range, span_zy_range))
             rangeFromByteRange(zig_text, span.zig_range.start, span.zig_range.end)
         else if (code_map.fast_column_mapping.items[span_index])
-            types.Range{
-                .start = code_map.zyPositionToZigInSpanFromText(span_index, zy_text, request_range.start),
-                .end = code_map.zyPositionToZigInSpanFromText(span_index, zy_text, request_range.end),
+            Range{
+                .start = code_map.zyPositionToZigInSpanFromText(
+                    span_index,
+                    zy_text,
+                    request_range.start,
+                ),
+                .end = code_map.zyPositionToZigInSpanFromText(
+                    span_index,
+                    zy_text,
+                    request_range.end,
+                ),
             }
         else
-            types.Range{
-                .start = (try translation_context.zyPositionToZigInSpan(span_index, request_range.start)) orelse continue,
-                .end = (try translation_context.zyPositionToZigInSpan(span_index, request_range.end)) orelse continue,
+            Range{
+                .start = (try translation_context.zyPositionToZigInSpan(
+                    span_index,
+                    request_range.start,
+                )) orelse continue,
+                .end = (try translation_context.zyPositionToZigInSpan(
+                    span_index,
+                    request_range.end,
+                )) orelse continue,
             };
         if (rangeIsEmpty(zig_range)) continue;
         try ranges.append(allocator, zig_range);
@@ -4589,7 +5469,7 @@ fn zyRangeToSortedZigRanges(
     return try ranges.toOwnedSlice(allocator);
 }
 
-fn zyRangeFromTsRange(range: ts.Range) types.Range {
+fn zyRangeFromTsRange(range: TsRange) Range {
     return .{
         .start = .{
             .line = range.start_point.row,
@@ -4602,7 +5482,7 @@ fn zyRangeFromTsRange(range: ts.Range) types.Range {
     };
 }
 
-fn rangeFromByteRange(text: []const u8, start: usize, end: usize) types.Range {
+fn rangeFromByteRange(text: []const u8, start: usize, end: usize) Range {
     return .{
         .start = lsp.offsets.indexToPosition(text, start, .@"utf-8"),
         .end = lsp.offsets.indexToPosition(text, end, .@"utf-8"),
@@ -4610,17 +5490,17 @@ fn rangeFromByteRange(text: []const u8, start: usize, end: usize) types.Range {
 }
 
 fn appendAliasRenameEditsFromDiff(
-    arena: std.mem.Allocator,
-    edits: *std.ArrayList(types.TextEdit),
-    seen_starts: *std.AutoHashMapUnmanaged(usize, void),
+    arena: Allocator,
+    edits: *ArrayList(TextEdit),
+    seen_starts: *AutoHashMapUnmanaged(usize, void),
     zy_text: []const u8,
-    zy_range: ts.Range,
+    zy_range: TsRange,
     zig_text: []const u8,
     zig_range: CodeMap.ByteRange,
     diff_edits: []const Edit,
     alias_name: []const u8,
     new_name: []const u8,
-    offset_encoding: lsp.offsets.Encoding,
+    offset_encoding: Encoding,
 ) OOM!void {
     var zy_cursor: usize = 0;
     var zig_cursor: usize = 0;
@@ -4663,9 +5543,9 @@ fn appendAliasRenameEditsFromDiff(
 }
 
 fn appendAliasRenameEditsFromEqual(
-    arena: std.mem.Allocator,
-    edits: *std.ArrayList(types.TextEdit),
-    seen_starts: *std.AutoHashMapUnmanaged(usize, void),
+    arena: Allocator,
+    edits: *ArrayList(TextEdit),
+    seen_starts: *AutoHashMapUnmanaged(usize, void),
     zy_text: []const u8,
     zy_start: usize,
     zig_text: []const u8,
@@ -4673,9 +5553,10 @@ fn appendAliasRenameEditsFromEqual(
     equal_text: []const u8,
     alias_name: []const u8,
     new_name: []const u8,
-    offset_encoding: lsp.offsets.Encoding,
+    offset_encoding: Encoding,
 ) OOM!void {
-    // TODO: Drop this when alias rename uses token-based diffing instead of string diffing.
+    // TODO: Drop this when alias rename uses token-based diffing instead of string
+    // diffing.
     var index: usize = 0;
     while (index < equal_text.len) : (index += 1) {
         const zy_absolute = zy_start + index;
@@ -4719,15 +5600,15 @@ fn appendAliasRenameEditsFromEqual(
 }
 
 fn appendAliasRenameEditsFromDelete(
-    arena: std.mem.Allocator,
-    edits: *std.ArrayList(types.TextEdit),
-    seen_starts: *std.AutoHashMapUnmanaged(usize, void),
+    arena: Allocator,
+    edits: *ArrayList(TextEdit),
+    seen_starts: *AutoHashMapUnmanaged(usize, void),
     zy_text: []const u8,
     delete_start: usize,
     deleted_text: []const u8,
     alias_name: []const u8,
     new_name: []const u8,
-    offset_encoding: lsp.offsets.Encoding,
+    offset_encoding: Encoding,
 ) OOM!void {
     var index: usize = 0;
     while (index < deleted_text.len) : (index += 1) {
@@ -4769,14 +5650,14 @@ fn appendAliasRenameEditsFromDelete(
 }
 
 fn appendAliasCodeEdit(
-    arena: std.mem.Allocator,
-    edits: *std.ArrayList(types.TextEdit),
-    seen_starts: *std.AutoHashMapUnmanaged(usize, void),
+    arena: Allocator,
+    edits: *ArrayList(TextEdit),
+    seen_starts: *AutoHashMapUnmanaged(usize, void),
     zy_text: []const u8,
     start: usize,
     end: usize,
     new_text: []const u8,
-    offset_encoding: lsp.offsets.Encoding,
+    offset_encoding: Encoding,
 ) OOM!void {
     const gop = try seen_starts.getOrPut(arena, start);
     if (gop.found_existing) return;
@@ -4800,14 +5681,18 @@ fn isAliasByte(byte: u8) bool {
     return std.ascii.isAlphanumeric(byte) or byte == '_';
 }
 
+/// A generated Zig code range and its original grammar location.
 const ZigCodeSpan = struct {
-    range: ts.Range,
+    range: TsRange,
     fast_column_mapping: bool,
 };
 
-fn zigCodeSpanForLine(zy_text: []const u8, zy_root: ts.Node, line: u32) ?ZigCodeSpan {
-    const line_start: ts.Point = .{ .row = line, .column = 0 };
-    var node = zy_root.descendantForPointRange(line_start, lineEndPoint(zy_root, line)) orelse return null;
+fn zigCodeSpanForLine(zy_text: []const u8, zy_root: Node, line: u32) ?ZigCodeSpan {
+    const line_start: Point = .{ .row = line, .column = 0 };
+    var node = zy_root.descendantForPointRange(
+        line_start,
+        lineEndPoint(zy_root, line),
+    ) orelse return null;
     if (std.mem.eql(u8, node.kind(), "zig_code")) return zigCodeSpan(zy_text, node);
 
     while (true) {
@@ -4819,14 +5704,14 @@ fn zigCodeSpanForLine(zy_text: []const u8, zy_root: ts.Node, line: u32) ?ZigCode
     }
 }
 
-fn zigCodeSpan(zy_text: []const u8, zig_code: ts.Node) ZigCodeSpan {
+fn zigCodeSpan(zy_text: []const u8, zig_code: Node) ZigCodeSpan {
     return .{
         .range = zig_code.range(),
         .fast_column_mapping = isFastCodeDirective(zy_text, zig_code),
     };
 }
 
-fn isFastCodeDirective(zy_text: []const u8, zig_code: ts.Node) bool {
+fn isFastCodeDirective(zy_text: []const u8, zig_code: Node) bool {
     const code_block = zig_code.parent() orelse return false;
     if (!std.mem.eql(u8, code_block.kind(), "code_block")) return false;
     const directive = code_block.parent() orelse return false;
@@ -4839,7 +5724,7 @@ fn isFastCodeDirective(zy_text: []const u8, zig_code: ts.Node) bool {
         std.mem.eql(u8, name, "%include");
 }
 
-fn directiveNameChild(directive: ts.Node) ?ts.Node {
+fn directiveNameChild(directive: Node) ?Node {
     const child_count = directive.namedChildCount();
     var index: u32 = 0;
     while (index < child_count) : (index += 1) {
@@ -4849,7 +5734,7 @@ fn directiveNameChild(directive: ts.Node) ?ts.Node {
     return null;
 }
 
-fn isDirectiveNameNode(node: ts.Node) bool {
+fn isDirectiveNameNode(node: Node) bool {
     const kind = node.kind();
     return std.mem.eql(u8, kind, "arg_directive_name") or
         std.mem.eql(u8, kind, "directive_name") or
@@ -4858,13 +5743,13 @@ fn isDirectiveNameNode(node: ts.Node) bool {
         std.mem.eql(u8, kind, "impl_name");
 }
 
-fn lineEndPoint(zy_root: ts.Node, line: u32) ts.Point {
+fn lineEndPoint(zy_root: Node, line: u32) Point {
     const zy_end = zy_root.endPoint();
     if (zy_end.row == line) return zy_end;
     return .{ .row = line, .column = std.math.maxInt(u32) };
 }
 
-fn descendantOfKindOnLine(node: ts.Node, kind: []const u8, line: u32) ?ts.Node {
+fn descendantOfKindOnLine(node: Node, kind: []const u8, line: u32) ?Node {
     var cursor = node.walk();
     defer cursor.destroy();
 
@@ -4881,7 +5766,7 @@ fn descendantOfKindOnLine(node: ts.Node, kind: []const u8, line: u32) ?ts.Node {
     }
 }
 
-fn nodeContainsLine(node: ts.Node, line: u32) bool {
+fn nodeContainsLine(node: Node, line: u32) bool {
     return node.startPoint().row <= line and line <= node.endPoint().row;
 }
 
@@ -4908,7 +5793,11 @@ fn parseLineDirective(line: []const u8) ?LineDirective {
     while (index < line.len and std.ascii.isDigit(line[index])) index += 1;
     const number_end = index;
     if (number_start == number_end) return null;
-    const line_number = std.fmt.parseInt(u32, line[number_start..number_end], 10) catch return null;
+    const line_number = std.fmt.parseInt(
+        u32,
+        line[number_start..number_end],
+        10,
+    ) catch return null;
 
     if (index >= line.len or (line[index] != ' ' and line[index] != '\t')) return null;
     while (index < line.len and (line[index] == ' ' or line[index] == '\t')) index += 1;
@@ -4920,26 +5809,34 @@ fn parseLineDirective(line: []const u8) ?LineDirective {
     };
 }
 
-pub fn translateHover(hover_result: *types.Hover, map: *RequestTranslationContext) OOM!void {
+/// Translate hover from generated Zig to grammar coordinates.
+pub fn translateHover(hover_result: *Hover, map: *RequestTranslationContext) OOM!void {
     if (hover_result.range) |range| {
         hover_result.range = try map.zigRangeToZy(range);
     }
 }
 
+/// Translate definition from generated Zig to grammar coordinates.
 pub fn translateDefinition(
-    arena: std.mem.Allocator,
-    definition_result: lsp.types.Definition.Result,
+    arena: Allocator,
+    definition_result: Definition.Result,
     map: *RequestTranslationContext,
     zig_uri: []const u8,
     zy_uri: []const u8,
-) OOM!?lsp.types.Definition.Result {
+) OOM!?Definition.Result {
     return switch (definition_result) {
-        .definition => |definition_value| if (try translateDefinitionValue(arena, definition_value, map, zig_uri, zy_uri)) |translated|
+        .definition => |definition_value| if (try translateDefinitionValue(
+            arena,
+            definition_value,
+            map,
+            zig_uri,
+            zy_uri,
+        )) |translated|
             .{ .definition = translated }
         else
             null,
         .definition_links => |links| blk: {
-            var translated: std.ArrayList(types.DefinitionLink) = .empty;
+            var translated: ArrayList(DefinitionLink) = .empty;
             for (links) |link| {
                 if (try translateDefinitionLink(link, map, zig_uri, zy_uri)) |mapped| {
                     try translated.append(arena, mapped);
@@ -4952,20 +5849,26 @@ pub fn translateDefinition(
     };
 }
 
+/// Translate definition value from generated Zig to grammar coordinates.
 pub fn translateDefinitionValue(
-    arena: std.mem.Allocator,
-    definition_result: types.Definition,
+    arena: Allocator,
+    definition_result: LspDefinition,
     map: *RequestTranslationContext,
     zig_uri: []const u8,
     zy_uri: []const u8,
-) OOM!?types.Definition {
+) OOM!?LspDefinition {
     return switch (definition_result) {
-        .location => |location| if (try translateLocation(location, map, zig_uri, zy_uri)) |translated|
+        .location => |location| if (try translateLocation(
+            location,
+            map,
+            zig_uri,
+            zy_uri,
+        )) |translated|
             .{ .location = translated }
         else
             null,
         .locations => |locations| blk: {
-            var translated: std.ArrayList(types.Location) = .empty;
+            var translated: ArrayList(Location) = .empty;
             for (locations) |location| {
                 if (try translateLocation(location, map, zig_uri, zy_uri)) |mapped| {
                     try translated.append(arena, mapped);
@@ -4979,43 +5882,52 @@ pub fn translateDefinitionValue(
 }
 
 fn translateDefinitionLink(
-    link: types.DefinitionLink,
+    link: DefinitionLink,
     map: *RequestTranslationContext,
     zig_uri: []const u8,
     zy_uri: []const u8,
-) OOM!?types.DefinitionLink {
+) OOM!?DefinitionLink {
     if (!std.mem.eql(u8, link.targetUri, zig_uri)) return link;
     return .{
-        .originSelectionRange = if (link.originSelectionRange) |range| try map.zigRangeToZy(range) else null,
+        .originSelectionRange = if (link.originSelectionRange) |range|
+            try map.zigRangeToZy(range)
+        else
+            null,
         .targetUri = zy_uri,
         .targetRange = (try map.zigRangeToZy(link.targetRange)) orelse return null,
-        .targetSelectionRange = (try map.zigRangeToZy(link.targetSelectionRange)) orelse return null,
+        .targetSelectionRange = (try map.zigRangeToZy(
+            link.targetSelectionRange,
+        )) orelse return null,
     };
 }
 
+/// Translate locations from generated Zig to grammar coordinates.
 pub fn translateLocations(
-    arena: std.mem.Allocator,
-    locations: []const types.Location,
+    arena: Allocator,
+    locations: []const Location,
     map: *RequestTranslationContext,
     zig_uri: []const u8,
     zy_uri: []const u8,
-) OOM!?[]const types.Location {
-    var translated: std.ArrayList(types.Location) = .empty;
+) OOM!?[]const Location {
+    var translated: ArrayList(Location) = .empty;
     for (locations) |location| {
         if (try translateLocation(location, map, zig_uri, zy_uri)) |mapped| {
             try translated.append(arena, mapped);
         }
     }
 
-    return if (translated.items.len == 0) null else try translated.toOwnedSlice(arena);
+    return if (translated.items.len == 0)
+        null
+    else
+        try translated.toOwnedSlice(arena);
 }
 
 fn translateDocumentHighlights(
-    arena: std.mem.Allocator,
-    highlights: []const types.DocumentHighlight,
+    arena: Allocator,
+    highlights: []const DocumentHighlight,
     map: *RequestTranslationContext,
-) OOM!?[]const types.DocumentHighlight {
-    var translated: std.ArrayList(types.DocumentHighlight) = .empty;
+) OOM!?[]const DocumentHighlight {
+    var translated: ArrayList(DocumentHighlight) = .empty;
     var position_cursor = ZigPositionCursor{ .context = map, .span_index = null };
     for (highlights) |highlight| {
         if (try translateDocumentHighlight(highlight, &position_cursor)) |mapped| {
@@ -5023,35 +5935,45 @@ fn translateDocumentHighlights(
         }
     }
 
-    return if (translated.items.len == 0) null else try translated.toOwnedSlice(arena);
+    return if (translated.items.len == 0)
+        null
+    else
+        try translated.toOwnedSlice(arena);
 }
 
 fn translateDocumentHighlight(
-    highlight: types.DocumentHighlight,
+    highlight: DocumentHighlight,
     position_cursor: *ZigPositionCursor,
-) OOM!?types.DocumentHighlight {
+) OOM!?DocumentHighlight {
     return .{
         .range = (try position_cursor.zigRangeToZy(highlight.range)) orelse return null,
         .kind = highlight.kind,
     };
 }
 
+/// Translate completion result from generated Zig to grammar coordinates.
 pub fn translateCompletionResult(
-    arena: std.mem.Allocator,
-    result: *lsp.ResultType("textDocument/completion"),
+    arena: Allocator,
+    result: *ResultType("textDocument/completion"),
     map: *RequestTranslationContext,
 ) OOM!void {
     const completion_result = result.* orelse return;
     switch (completion_result) {
         .completion_items => |items| {
-            result.* = .{ .completion_items = try translateCompletionItems(arena, items, map) };
+            result.* = .{
+                .completion_items = try translateCompletionItems(arena, items, map),
+            };
         },
         .completion_list => |list| {
             var translated_list = list;
             translated_list.items = try translateCompletionItems(arena, list.items, map);
             if (translated_list.itemDefaults) |*defaults| {
                 if (defaults.editRange) |*edit_range| {
-                    edit_range.* = (try translateCompletionDefaultEditRange(edit_range.*, map)) orelse return;
+                    edit_range.* =
+                        (try translateCompletionDefaultEditRange(
+                            edit_range.*,
+                            map,
+                        )) orelse return;
                 }
             }
             result.* = .{ .completion_list = translated_list };
@@ -5059,17 +5981,25 @@ pub fn translateCompletionResult(
     }
 }
 
+/// Translate inlay hints from generated Zig to grammar coordinates.
 pub fn translateInlayHints(
-    arena: std.mem.Allocator,
-    hints: []const types.InlayHint,
+    arena: Allocator,
+    hints: []const InlayHint,
     map: *RequestTranslationContext,
     zig_uri: []const u8,
     zy_uri: []const u8,
-) OOM![]const types.InlayHint {
-    var translated: std.ArrayList(types.InlayHint) = .empty;
+) OOM![]const InlayHint {
+    var translated: ArrayList(InlayHint) = .empty;
     var position_cursor = ZigPositionCursor{ .context = map, .span_index = null };
     for (hints) |hint| {
-        if (try translateInlayHint(arena, hint, map, &position_cursor, zig_uri, zy_uri)) |mapped| {
+        if (try translateInlayHint(
+            arena,
+            hint,
+            map,
+            &position_cursor,
+            zig_uri,
+            zy_uri,
+        )) |mapped| {
             try translated.append(arena, mapped);
         }
     }
@@ -5077,7 +6007,7 @@ pub fn translateInlayHints(
 }
 
 fn translateSemanticTokenData(
-    arena: std.mem.Allocator,
+    arena: Allocator,
     data: []u32,
     map: *RequestTranslationContext,
 ) Error![]const u32 {
@@ -5093,12 +6023,15 @@ fn translateSemanticTokenData(
     var index: usize = 0;
     while (index + 4 < data.len) : (index += 5) {
         line += data[index];
-        character = if (data[index] == 0) character + data[index + 1] else data[index + 1];
+        character = if (data[index] == 0)
+            character + data[index + 1]
+        else
+            data[index + 1];
         const length = data[index + 2];
         const token_type = data[index + 3];
         const token_modifiers = data[index + 4];
 
-        const zig_range: types.Range = .{
+        const zig_range: Range = .{
             .start = .{ .line = line, .character = character },
             .end = .{ .line = line, .character = character + length },
         };
@@ -5140,14 +6073,14 @@ fn translateSemanticTokenData(
 }
 
 fn translateSemanticTokenRangeData(
-    arena: std.mem.Allocator,
+    arena: Allocator,
     data: []u32,
     map: *RequestTranslationContext,
 ) Error![]const u32 {
     const span_mappings = try semanticSpanMappings(arena, map.map, map.zig_text);
     defer arena.free(span_mappings);
     var position_cursor = ZigPositionCursor{ .context = map, .span_index = null };
-    var translated: std.ArrayList(AbsoluteSemanticToken) = .empty;
+    var translated: ArrayList(AbsoluteSemanticToken) = .empty;
     defer translated.deinit(arena);
 
     var line: u32 = 0;
@@ -5155,12 +6088,15 @@ fn translateSemanticTokenRangeData(
     var index: usize = 0;
     while (index + 4 < data.len) : (index += 5) {
         line += data[index];
-        character = if (data[index] == 0) character + data[index + 1] else data[index + 1];
+        character = if (data[index] == 0)
+            character + data[index + 1]
+        else
+            data[index + 1];
         const length = data[index + 2];
         const token_type = data[index + 3];
         const token_modifiers = data[index + 4];
 
-        const zig_range: types.Range = .{
+        const zig_range: Range = .{
             .start = .{ .line = line, .character = character },
             .end = .{ .line = line, .character = character + length },
         };
@@ -5199,6 +6135,7 @@ fn translateSemanticTokenRangeData(
     return encodeSemanticTokenDataInPlace(encoded);
 }
 
+/// Semantic tokens retained after source-span filtering.
 const FilteredSemanticTokens = struct {
     data: []const u32,
     scanned_count: usize,
@@ -5206,11 +6143,11 @@ const FilteredSemanticTokens = struct {
 };
 
 fn translateSemanticTokenRangeDataFiltered(
-    arena: std.mem.Allocator,
+    arena: Allocator,
     data: []const u32,
     map: *RequestTranslationContext,
-    requested_zig_range: types.Range,
-    replacement_zy_range: types.Range,
+    requested_zig_range: Range,
+    replacement_zy_range: Range,
 ) Error!FilteredSemanticTokens {
     if (rangeIsEmpty(replacement_zy_range)) {
         return .{
@@ -5223,7 +6160,7 @@ fn translateSemanticTokenRangeDataFiltered(
     var position_cursor = ZigPositionCursor{ .context = map, .span_index = null };
     var mapped_span_index: ?usize = null;
     var mapped_span: SemanticSpanMapping = undefined;
-    var translated: std.ArrayList(AbsoluteSemanticToken) = .empty;
+    var translated: ArrayList(AbsoluteSemanticToken) = .empty;
     defer translated.deinit(arena);
 
     var line: u32 = 0;
@@ -5232,12 +6169,15 @@ fn translateSemanticTokenRangeDataFiltered(
     var scanned_count: usize = 0;
     while (index + 4 < data.len) : (index += 5) {
         line += data[index];
-        character = if (data[index] == 0) character + data[index + 1] else data[index + 1];
+        character = if (data[index] == 0)
+            character + data[index + 1]
+        else
+            data[index + 1];
         const length = data[index + 2];
         const token_type = data[index + 3];
         const token_modifiers = data[index + 4];
 
-        const zig_range: types.Range = .{
+        const zig_range: Range = .{
             .start = .{ .line = line, .character = character },
             .end = .{ .line = line, .character = character + length },
         };
@@ -5294,12 +6234,16 @@ fn translateSemanticTokenRangeDataFiltered(
 }
 
 fn semanticSpanMappings(
-    arena: std.mem.Allocator,
+    arena: Allocator,
     code_map: *const CodeMap,
     zig_text: []const u8,
 ) OOM![]const SemanticSpanMapping {
     const mappings = try arena.alloc(SemanticSpanMapping, code_map.zig_span.items.len);
-    for (mappings, code_map.zig_span.items, code_map.fast_column_mapping.items) |*mapping, span, fast| {
+    for (
+        mappings,
+        code_map.zig_span.items,
+        code_map.fast_column_mapping.items,
+    ) |*mapping, span, fast| {
         mapping.* = semanticSpanMappingForSpan(zig_text, span, fast);
     }
     return mappings;
@@ -5311,7 +6255,11 @@ fn semanticSpanMappingForSpan(
     fast_column_mapping: bool,
 ) SemanticSpanMapping {
     return .{
-        .zig_range = rangeFromByteRange(zig_text, span.zig_range.start, span.zig_range.end),
+        .zig_range = rangeFromByteRange(
+            zig_text,
+            span.zig_range.start,
+            span.zig_range.end,
+        ),
         .fast_column_mapping = fast_column_mapping,
     };
 }
@@ -5321,8 +6269,8 @@ fn translateSemanticTokenRange(
     position_cursor: *ZigPositionCursor,
     span_mappings: []const SemanticSpanMapping,
     span_index: usize,
-    zig_range: types.Range,
-) OOM!?types.Range {
+    zig_range: Range,
+) OOM!?Range {
     return translateSemanticTokenRangeFromMapping(
         map,
         position_cursor,
@@ -5337,29 +6285,40 @@ fn translateSemanticTokenRangeFromMapping(
     position_cursor: *ZigPositionCursor,
     mapping: SemanticSpanMapping,
     span_index: usize,
-    zig_range: types.Range,
-) OOM!?types.Range {
+    zig_range: Range,
+) OOM!?Range {
     if (!rangeContainsRange(mapping.zig_range, zig_range)) return null;
 
     if (mapping.fast_column_mapping) {
         return .{
-            .start = map.map.zigPositionToZyInSpanFromText(span_index, map.zy_text, zig_range.start),
-            .end = map.map.zigPositionToZyInSpanFromText(span_index, map.zy_text, zig_range.end),
+            .start = map.map.zigPositionToZyInSpanFromText(
+                span_index,
+                map.zy_text,
+                zig_range.start,
+            ),
+            .end = map.map.zigPositionToZyInSpanFromText(
+                span_index,
+                map.zy_text,
+                zig_range.end,
+            ),
         };
     }
 
     return try position_cursor.zigRangeToZy(zig_range);
 }
 
+/// Original and generated positions for a semantic-token span.
 const SemanticSpanMapping = struct {
-    zig_range: types.Range,
+    zig_range: Range,
     fast_column_mapping: bool,
 };
 
-fn rangeContainsRange(outer: types.Range, inner: types.Range) bool {
-    return !positionLessThan(inner.start, outer.start) and !positionLessThan(outer.end, inner.end);
+fn rangeContainsRange(outer: Range, inner: Range) bool {
+    return !positionLessThan(inner.start, outer.start) and
+        !positionLessThan(outer.end, inner.end);
 }
 
+/// A semantic token interval in source coordinates.
 const SemanticTokenRange = struct {
     start: usize,
     end: usize,
@@ -5391,7 +6350,10 @@ fn reorderSemanticTokenRanges(
         if (range.start != out_start) {
             std.mem.rotate(u32, data[out_start..range.end], range.start - out_start);
             for (token_ranges) |*other| {
-                if (other.seen and other.start >= out_start and other.end <= range.start) {
+                if (other.seen and
+                    other.start >= out_start and
+                    other.end <= range.start)
+                {
                     other.start += token_data_len;
                     other.end += token_data_len;
                 }
@@ -5426,7 +6388,10 @@ fn encodeSemanticTokenDataInPlaceFromBase(
         }
 
         data[index] = line - previous_line;
-        data[index + 1] = if (data[index] == 0) character - previous_character else character;
+        data[index + 1] = if (data[index] == 0)
+            character - previous_character
+        else
+            character;
         previous_line = line;
         previous_character = character;
     }
@@ -5435,18 +6400,20 @@ fn encodeSemanticTokenDataInPlaceFromBase(
 }
 
 fn applySemanticTokenEdits(
-    allocator: std.mem.Allocator,
+    allocator: Allocator,
     previous: []const u32,
-    edits: []const types.SemanticTokensEdit,
+    edits: []const SemanticTokensEdit,
 ) Error![]u32 {
-    var updated: std.ArrayList(u32) = .empty;
+    var updated: ArrayList(u32) = .empty;
     errdefer updated.deinit(allocator);
 
     var cursor: usize = 0;
     for (edits) |edit| {
         const start: usize = @intCast(edit.start);
         const delete_count: usize = @intCast(edit.deleteCount);
-        if (start < cursor or start > previous.len or start + delete_count > previous.len) {
+        if (start < cursor or start > previous.len or
+            start + delete_count > previous.len)
+        {
             return error.UnexpectedResponse;
         }
 
@@ -5459,24 +6426,29 @@ fn applySemanticTokenEdits(
 }
 
 fn semanticTokenDeltaEdits(
-    allocator: std.mem.Allocator,
+    allocator: Allocator,
     previous: []const u32,
     current: []const u32,
-) OOM![]const types.SemanticTokensEdit {
+) OOM![]const SemanticTokensEdit {
     var prefix: usize = 0;
-    while (prefix < previous.len and prefix < current.len and previous[prefix] == current[prefix]) {
+    while (prefix < previous.len and
+        prefix < current.len and
+        previous[prefix] == current[prefix])
+    {
         prefix += 1;
     }
 
     var previous_suffix = previous.len;
     var current_suffix = current.len;
-    while (previous_suffix > prefix and current_suffix > prefix and previous[previous_suffix - 1] == current[current_suffix - 1]) {
+    while (previous_suffix > prefix and current_suffix > prefix and
+        previous[previous_suffix - 1] == current[current_suffix - 1])
+    {
         previous_suffix -= 1;
         current_suffix -= 1;
     }
 
     if (prefix == previous.len and prefix == current.len) {
-        return try allocator.alloc(types.SemanticTokensEdit, 0);
+        return try allocator.alloc(SemanticTokensEdit, 0);
     }
 
     const edit_start = semanticTokenDataSlotStart(prefix);
@@ -5485,7 +6457,7 @@ fn semanticTokenDeltaEdits(
 
     const inserted = try allocator.dupe(u32, current[edit_start..current_edit_end]);
     errdefer allocator.free(inserted);
-    const edits = try allocator.alloc(types.SemanticTokensEdit, 1);
+    const edits = try allocator.alloc(SemanticTokensEdit, 1);
     edits[0] = .{
         .start = @intCast(edit_start),
         .deleteCount = @intCast(previous_edit_end - edit_start),
@@ -5503,6 +6475,7 @@ fn semanticTokenDataSlotEnd(index: usize) usize {
     return if (remainder == 0) index else index + (5 - remainder);
 }
 
+/// Semantic token with absolute line and column coordinates.
 const AbsoluteSemanticToken = struct {
     line: u32,
     character: u32,
@@ -5510,14 +6483,14 @@ const AbsoluteSemanticToken = struct {
     token_type: u32,
     token_modifiers: u32,
 
-    fn endPosition(token: AbsoluteSemanticToken) types.Position {
+    fn endPosition(token: AbsoluteSemanticToken) Position {
         return .{
             .line = token.line,
             .character = token.character + token.length,
         };
     }
 
-    fn startPosition(token: AbsoluteSemanticToken) types.Position {
+    fn startPosition(token: AbsoluteSemanticToken) Position {
         return .{
             .line = token.line,
             .character = token.character,
@@ -5525,7 +6498,11 @@ const AbsoluteSemanticToken = struct {
     }
 };
 
-fn absoluteSemanticTokenLessThan(_: void, lhs: AbsoluteSemanticToken, rhs: AbsoluteSemanticToken) bool {
+fn absoluteSemanticTokenLessThan(
+    _: void,
+    lhs: AbsoluteSemanticToken,
+    rhs: AbsoluteSemanticToken,
+) bool {
     if (lhs.line != rhs.line) return lhs.line < rhs.line;
     if (lhs.character != rhs.character) return lhs.character < rhs.character;
     if (lhs.length != rhs.length) return lhs.length < rhs.length;
@@ -5534,7 +6511,7 @@ fn absoluteSemanticTokenLessThan(_: void, lhs: AbsoluteSemanticToken, rhs: Absol
 }
 
 fn semanticTokenIndexFromData(
-    allocator: std.mem.Allocator,
+    allocator: Allocator,
     data: []const u32,
 ) OOM![]AbsoluteSemanticToken {
     const token_count = data.len / 5;
@@ -5550,7 +6527,10 @@ fn semanticTokenIndexFromData(
         token_index += 1;
     }) {
         line += data[data_index];
-        character = if (data[data_index] == 0) character + data[data_index + 1] else data[data_index + 1];
+        character = if (data[data_index] == 0)
+            character + data[data_index + 1]
+        else
+            data[data_index + 1];
         index[token_index] = .{
             .line = line,
             .character = character,
@@ -5562,40 +6542,55 @@ fn semanticTokenIndexFromData(
     return index;
 }
 
+/// State for rebuilding a translated semantic token stream.
 const SemanticTokenRebuild = struct {
     data: []u32,
     index: []AbsoluteSemanticToken,
 
-    fn deinit(rebuilt: *SemanticTokenRebuild, allocator: std.mem.Allocator) void {
+    fn deinit(rebuilt: *SemanticTokenRebuild, allocator: Allocator) void {
         allocator.free(rebuilt.data);
         allocator.free(rebuilt.index);
     }
 };
 
 fn rebuildSemanticTokensFromRange(
-    allocator: std.mem.Allocator,
+    allocator: Allocator,
     previous_index: []const AbsoluteSemanticToken,
     dirty: SemanticDirtyRange,
-    replacement_range: types.Range,
+    replacement_range: Range,
     current_range_data: []const u32,
 ) Error!SemanticTokenRebuild {
-    const current_range_index = try semanticTokenIndexFromData(allocator, current_range_data);
+    const current_range_index = try semanticTokenIndexFromData(
+        allocator,
+        current_range_data,
+    );
     defer allocator.free(current_range_index);
-    std.mem.sort(AbsoluteSemanticToken, current_range_index, {}, absoluteSemanticTokenLessThan);
+    std.mem.sort(
+        AbsoluteSemanticToken,
+        current_range_index,
+        {},
+        absoluteSemanticTokenLessThan,
+    );
 
-    var rebuilt: std.ArrayList(AbsoluteSemanticToken) = .empty;
+    var rebuilt: ArrayList(AbsoluteSemanticToken) = .empty;
     defer rebuilt.deinit(allocator);
 
     for (previous_index) |previous_token| {
         const previous_range = semanticTokenRange(previous_token);
         if (semanticTokenAffectedByDirty(previous_range, dirty.previous)) continue;
 
-        const current_token = if (!positionLessThan(previous_token.startPosition(), dirty.previous.end))
+        const current_token = if (!positionLessThan(
+            previous_token.startPosition(),
+            dirty.previous.end,
+        ))
             try transformSemanticTokenAfterDirty(previous_token, dirty)
         else
             previous_token;
 
-        if (semanticTokenIntersectsRange(semanticTokenRange(current_token), replacement_range)) continue;
+        if (semanticTokenIntersectsRange(
+            semanticTokenRange(current_token),
+            replacement_range,
+        )) continue;
         if (semanticTokenIntersectsAny(current_token, current_range_index)) continue;
         try rebuilt.append(allocator, current_token);
     }
@@ -5612,10 +6607,10 @@ fn rebuildSemanticTokensFromRange(
 }
 
 fn rebuildSemanticTokenDataFromRange(
-    allocator: std.mem.Allocator,
+    allocator: Allocator,
     previous_index: []const AbsoluteSemanticToken,
     dirty: SemanticDirtyRange,
-    replacement_range: types.Range,
+    replacement_range: Range,
     current_range_data: []const u32,
 ) Error![]u32 {
     const rebuilt = try rebuildSemanticTokensFromRange(
@@ -5630,18 +6625,21 @@ fn rebuildSemanticTokenDataFromRange(
 }
 
 fn rebuildSemanticTokenDataWithoutZigChange(
-    allocator: std.mem.Allocator,
+    allocator: Allocator,
     previous_index: []const AbsoluteSemanticToken,
     dirty: SemanticDirtyRange,
 ) Error![]u32 {
-    var rebuilt: std.ArrayList(AbsoluteSemanticToken) = .empty;
+    var rebuilt: ArrayList(AbsoluteSemanticToken) = .empty;
     defer rebuilt.deinit(allocator);
 
     for (previous_index) |previous_token| {
         const previous_range = semanticTokenRange(previous_token);
         if (semanticTokenAffectedByDirty(previous_range, dirty.previous)) continue;
 
-        const current_token = if (!positionLessThan(previous_token.startPosition(), dirty.previous.end))
+        const current_token = if (!positionLessThan(
+            previous_token.startPosition(),
+            dirty.previous.end,
+        ))
             try transformSemanticTokenAfterDirty(previous_token, dirty)
         else
             previous_token;
@@ -5653,7 +6651,7 @@ fn rebuildSemanticTokenDataWithoutZigChange(
 }
 
 fn semanticTokenDataFromIndex(
-    allocator: std.mem.Allocator,
+    allocator: Allocator,
     tokens: []const AbsoluteSemanticToken,
 ) Error![]u32 {
     const data = try allocator.alloc(u32, tokens.len * 5);
@@ -5673,19 +6671,22 @@ fn semanticTokenDataFromIndex(
 }
 
 fn semanticTokenDataForRange(
-    allocator: std.mem.Allocator,
+    allocator: Allocator,
     tokens: []const AbsoluteSemanticToken,
-    range: types.Range,
+    range: Range,
 ) Error![]u32 {
     if (rangeIsEmpty(range)) return try allocator.alloc(u32, 0);
 
     const first = firstSemanticTokenIntersectingOrAfter(tokens, range.start);
     var end = first;
-    while (end < tokens.len and positionLessThan(tokens[end].startPosition(), range.end)) {
+    while (end < tokens.len and positionLessThan(
+        tokens[end].startPosition(),
+        range.end,
+    )) {
         end += 1;
     }
 
-    var kept: std.ArrayList(AbsoluteSemanticToken) = .empty;
+    var kept: ArrayList(AbsoluteSemanticToken) = .empty;
     defer kept.deinit(allocator);
     for (tokens[first..end]) |token| {
         if (rangeIntersection(semanticTokenRange(token), range) != null) {
@@ -5697,7 +6698,7 @@ fn semanticTokenDataForRange(
 
 fn firstSemanticTokenIntersectingOrAfter(
     tokens: []const AbsoluteSemanticToken,
-    start: types.Position,
+    start: Position,
 ) usize {
     var low: usize = 0;
     var high: usize = tokens.len;
@@ -5719,31 +6720,40 @@ fn semanticTokenIntersectsAny(
     const range = semanticTokenRange(token);
     const first = firstSemanticTokenIntersectingOrAfter(sorted_tokens, range.start);
     var index = first;
-    while (index < sorted_tokens.len and positionLessThan(sorted_tokens[index].startPosition(), range.end)) : (index += 1) {
-        if (rangeIntersection(range, semanticTokenRange(sorted_tokens[index])) != null) return true;
+    while (index < sorted_tokens.len and positionLessThan(
+        sorted_tokens[index].startPosition(),
+        range.end,
+    )) : (index += 1) {
+        if (rangeIntersection(
+            range,
+            semanticTokenRange(sorted_tokens[index]),
+        ) != null) return true;
     }
     return false;
 }
 
-fn semanticTokenRange(token: AbsoluteSemanticToken) types.Range {
+fn semanticTokenRange(token: AbsoluteSemanticToken) Range {
     return .{
         .start = token.startPosition(),
         .end = token.endPosition(),
     };
 }
 
-fn semanticTokenAffectedByDirty(token_range: types.Range, dirty_range: types.Range) bool {
-    if (!rangeIsEmpty(dirty_range)) return rangeIntersection(token_range, dirty_range) != null;
+fn semanticTokenAffectedByDirty(token_range: Range, dirty_range: Range) bool {
+    if (!rangeIsEmpty(dirty_range)) return rangeIntersection(
+        token_range,
+        dirty_range,
+    ) != null;
     return positionLessThan(token_range.start, dirty_range.start) and
         positionLessThan(dirty_range.start, token_range.end);
 }
 
-fn semanticTokenIntersectsRange(token_range: types.Range, replacement_range: types.Range) bool {
+fn semanticTokenIntersectsRange(token_range: Range, replacement_range: Range) bool {
     if (rangeIsEmpty(replacement_range)) return false;
     return rangeIntersection(token_range, replacement_range) != null;
 }
 
-fn rangeIsEmpty(range: types.Range) bool {
+fn rangeIsEmpty(range: Range) bool {
     return !positionLessThan(range.start, range.end);
 }
 
@@ -5753,7 +6763,8 @@ fn transformSemanticTokenAfterDirty(
 ) Error!AbsoluteSemanticToken {
     const start = transformPositionAfterDirty(token.startPosition(), dirty);
     const end = transformPositionAfterDirty(token.endPosition(), dirty);
-    if (start.line != end.line or end.character < start.character) return error.UnexpectedResponse;
+    if (start.line != end.line or
+        end.character < start.character) return error.UnexpectedResponse;
     return .{
         .line = start.line,
         .character = start.character,
@@ -5763,16 +6774,23 @@ fn transformSemanticTokenAfterDirty(
     };
 }
 
-fn transformPositionAfterDirty(position: types.Position, dirty: SemanticDirtyRange) types.Position {
+fn transformPositionAfterDirty(position: Position, dirty: SemanticDirtyRange) Position {
     if (positionLessThan(position, dirty.previous.end)) return position;
     if (position.line == dirty.previous.end.line) {
         return .{
             .line = dirty.current.end.line,
-            .character = dirty.current.end.character + (position.character - dirty.previous.end.character),
+            .character = dirty.current.end.character +
+                (position.character - dirty.previous.end.character),
         };
     }
 
-    const line_delta = @as(i64, dirty.current.end.line) - @as(i64, dirty.previous.end.line);
+    const line_delta = @as(
+        i64,
+        dirty.current.end.line,
+    ) - @as(
+        i64,
+        dirty.previous.end.line,
+    );
     return .{
         .line = adjustLine(position.line, line_delta),
         .character = position.character,
@@ -5786,15 +6804,18 @@ fn adjustLine(line: u32, line_delta: i64) u32 {
         line - @as(u32, @intCast(-line_delta));
 }
 
-fn semanticTokenDataRange(data: []const u32) ?types.Range {
+fn semanticTokenDataRange(data: []const u32) ?Range {
     var line: u32 = 0;
     var character: u32 = 0;
-    var range: ?types.Range = null;
+    var range: ?Range = null;
 
     var index: usize = 0;
     while (index + 4 < data.len) : (index += 5) {
         line += data[index];
-        character = if (data[index] == 0) character + data[index + 1] else data[index + 1];
+        character = if (data[index] == 0)
+            character + data[index + 1]
+        else
+            data[index + 1];
         range = rangeUnion(range, .{
             .start = .{ .line = line, .character = character },
             .end = .{ .line = line, .character = character + data[index + 2] },
@@ -5804,7 +6825,7 @@ fn semanticTokenDataRange(data: []const u32) ?types.Range {
     return range;
 }
 
-fn freeSemanticTokenEdits(allocator: std.mem.Allocator, edits: []const types.SemanticTokensEdit) void {
+fn freeSemanticTokenEdits(allocator: Allocator, edits: []const SemanticTokensEdit) void {
     for (edits) |edit| {
         if (edit.data) |data| allocator.free(data);
     }
@@ -5812,23 +6833,29 @@ fn freeSemanticTokenEdits(allocator: std.mem.Allocator, edits: []const types.Sem
 }
 
 fn translateInlayHint(
-    arena: std.mem.Allocator,
-    hint: types.InlayHint,
+    arena: Allocator,
+    hint: InlayHint,
     map: *RequestTranslationContext,
     position_cursor: *ZigPositionCursor,
     zig_uri: []const u8,
     zy_uri: []const u8,
-) OOM!?types.InlayHint {
+) OOM!?InlayHint {
     var translated = hint;
-    translated.position = (try position_cursor.zigPositionToZy(hint.position)) orelse return null;
+    translated.position = (try position_cursor.zigPositionToZy(hint.position)) orelse
+        return null;
     translated.label = switch (hint.label) {
         .string => hint.label,
         .inlay_hint_label_parts => |parts| blk: {
-            const translated_parts = try arena.alloc(types.InlayHintLabelPart, parts.len);
+            const translated_parts = try arena.alloc(InlayHintLabelPart, parts.len);
             for (parts, translated_parts) |part, *translated_part| {
                 translated_part.* = part;
                 if (part.location) |location| {
-                    translated_part.location = try translateLocation(location, map, zig_uri, zy_uri);
+                    translated_part.location = try translateLocation(
+                        location,
+                        map,
+                        zig_uri,
+                        zy_uri,
+                    );
                 }
             }
             break :blk .{ .inlay_hint_label_parts = translated_parts };
@@ -5836,16 +6863,20 @@ fn translateInlayHint(
     };
     if (hint.textEdits) |edits| {
         const translated_edits = try translateTextEdits(arena, edits, map);
-        translated.textEdits = if (translated_edits.len == edits.len) translated_edits else null;
+        translated.textEdits = if (translated_edits.len == edits.len)
+            translated_edits
+        else
+            null;
     }
     return translated;
 }
 
+/// Translate document symbols from generated Zig to grammar coordinates.
 pub fn translateDocumentSymbols(
-    arena: std.mem.Allocator,
-    result: lsp.types.DocumentSymbol.Result,
+    arena: Allocator,
+    result: LspDocumentSymbol.Result,
     map: *RequestTranslationContext,
-) OOM!?[]const types.DocumentSymbol {
+) OOM!?[]const DocumentSymbol {
     return switch (result) {
         .document_symbols => |symbols| {
             var position_cursor = ZigPositionCursor{ .context = map, .span_index = null };
@@ -5855,18 +6886,19 @@ pub fn translateDocumentSymbols(
     };
 }
 
+/// Translate workspace edit from generated Zig to grammar coordinates.
 pub fn translateWorkspaceEdit(
-    arena: std.mem.Allocator,
-    workspace_edit: types.WorkspaceEdit,
+    arena: Allocator,
+    workspace_edit: WorkspaceEdit,
     map: *RequestTranslationContext,
     zig_uri: []const u8,
     zy_uri: []const u8,
-) OOM!?types.WorkspaceEdit {
+) OOM!?WorkspaceEdit {
     var translated = workspace_edit;
     var has_changes = false;
 
     if (workspace_edit.changes) |changes| {
-        var translated_changes = std.json.ArrayHashMap([]const types.TextEdit){};
+        var translated_changes = ArrayHashMap([]const TextEdit){};
         var it = changes.map.iterator();
         while (it.next()) |entry| {
             const uri = entry.key_ptr.*;
@@ -5890,12 +6922,23 @@ pub fn translateWorkspaceEdit(
     }
 
     if (workspace_edit.documentChanges) |document_changes| {
-        var translated_document_changes: std.ArrayList(@TypeOf(document_changes[0])) = .empty;
+        var translated_document_changes: ArrayList(@TypeOf(document_changes[0])) = .empty;
         for (document_changes) |change| {
             switch (change) {
                 .text_document_edit => |edit| {
-                    if (try translateTextDocumentEdit(arena, edit, map, zig_uri, zy_uri)) |translated_edit| {
-                        try translated_document_changes.append(arena, .{ .text_document_edit = translated_edit });
+                    if (try translateTextDocumentEdit(
+                        arena,
+                        edit,
+                        map,
+                        zig_uri,
+                        zy_uri,
+                    )) |translated_edit| {
+                        try translated_document_changes.append(
+                            arena,
+                            .{
+                                .text_document_edit = translated_edit,
+                            },
+                        );
                     }
                 },
                 else => try translated_document_changes.append(arena, change),
@@ -5903,7 +6946,8 @@ pub fn translateWorkspaceEdit(
         }
 
         if (translated_document_changes.items.len != 0) {
-            translated.documentChanges = try translated_document_changes.toOwnedSlice(arena);
+            translated.documentChanges =
+                try translated_document_changes.toOwnedSlice(arena);
             has_changes = true;
         } else {
             translated.documentChanges = null;
@@ -5913,7 +6957,12 @@ pub fn translateWorkspaceEdit(
     return if (has_changes) translated else null;
 }
 
-fn translateLocation(location: types.Location, map: *RequestTranslationContext, zig_uri: []const u8, zy_uri: []const u8) OOM!?types.Location {
+fn translateLocation(
+    location: Location,
+    map: *RequestTranslationContext,
+    zig_uri: []const u8,
+    zy_uri: []const u8,
+) OOM!?Location {
     if (!std.mem.eql(u8, location.uri, zig_uri)) return location;
     return .{
         .uri = zy_uri,
@@ -5922,15 +6971,19 @@ fn translateLocation(location: types.Location, map: *RequestTranslationContext, 
 }
 
 fn translateDocumentSymbolSlice(
-    arena: std.mem.Allocator,
-    symbols: []const types.DocumentSymbol,
+    arena: Allocator,
+    symbols: []const DocumentSymbol,
     position_cursor: *ZigPositionCursor,
-) OOM!?[]const types.DocumentSymbol {
-    var translated: std.ArrayList(types.DocumentSymbol) = .empty;
+) OOM!?[]const DocumentSymbol {
+    var translated: ArrayList(DocumentSymbol) = .empty;
     for (symbols) |symbol| {
         if (startsWithYy(symbol.name)) {
             if (symbol.children) |children| {
-                if (try translateDocumentSymbolSlice(arena, children, position_cursor)) |mapped_children| {
+                if (try translateDocumentSymbolSlice(
+                    arena,
+                    children,
+                    position_cursor,
+                )) |mapped_children| {
                     try translated.appendSlice(arena, mapped_children);
                 }
             }
@@ -5941,14 +6994,17 @@ fn translateDocumentSymbolSlice(
         }
     }
 
-    return if (translated.items.len == 0) null else try translated.toOwnedSlice(arena);
+    return if (translated.items.len == 0)
+        null
+    else
+        try translated.toOwnedSlice(arena);
 }
 
 fn translateDocumentSymbol(
-    arena: std.mem.Allocator,
-    symbol: types.DocumentSymbol,
+    arena: Allocator,
+    symbol: DocumentSymbol,
     position_cursor: *ZigPositionCursor,
-) OOM!?types.DocumentSymbol {
+) OOM!?DocumentSymbol {
     return .{
         .name = symbol.name,
         .detail = symbol.detail,
@@ -5956,8 +7012,14 @@ fn translateDocumentSymbol(
         .tags = symbol.tags,
         .deprecated = symbol.deprecated,
         .range = (try position_cursor.zigRangeToZy(symbol.range)) orelse return null,
-        .selectionRange = (try position_cursor.zigRangeToZy(symbol.selectionRange)) orelse return null,
-        .children = if (symbol.children) |children| try translateDocumentSymbolSlice(arena, children, position_cursor) else null,
+        .selectionRange = (try position_cursor.zigRangeToZy(
+            symbol.selectionRange,
+        )) orelse return null,
+        .children = if (symbol.children) |children| try translateDocumentSymbolSlice(
+            arena,
+            children,
+            position_cursor,
+        ) else null,
     };
 }
 
@@ -5968,11 +7030,11 @@ fn startsWithYy(name: []const u8) bool {
 }
 
 fn translateCompletionItems(
-    arena: std.mem.Allocator,
-    items_const: []const types.CompletionItem,
+    arena: Allocator,
+    items_const: []const CompletionItem,
     map: *RequestTranslationContext,
-) OOM![]const types.CompletionItem {
-    const items = try arena.dupe(types.CompletionItem, items_const);
+) OOM![]const CompletionItem {
+    const items = try arena.dupe(CompletionItem, items_const);
     for (items) |*item| {
         if (item.textEdit) |text_edit| {
             item.textEdit = (try translateCompletionTextEdit(text_edit, map)) orelse {
@@ -5982,7 +7044,7 @@ fn translateCompletionItems(
         }
 
         if (item.additionalTextEdits) |edits| {
-            var translated_edits: std.ArrayList(types.TextEdit) = .empty;
+            var translated_edits: ArrayList(TextEdit) = .empty;
             for (edits) |edit| {
                 if (try translateTextEdit(edit, map)) |translated_edit| {
                     try translated_edits.append(arena, translated_edit);
@@ -5995,9 +7057,14 @@ fn translateCompletionItems(
     return items;
 }
 
-fn translateCompletionTextEdit(text_edit: types.CompletionItem.TextEdit, map: *RequestTranslationContext) OOM!?types.CompletionItem.TextEdit {
+fn translateCompletionTextEdit(
+    text_edit: CompletionItem.TextEdit,
+    map: *RequestTranslationContext,
+) OOM!?CompletionItem.TextEdit {
     return switch (text_edit) {
-        .text_edit => |edit| .{ .text_edit = (try translateTextEdit(edit, map)) orelse return null },
+        .text_edit => |edit| .{
+            .text_edit = (try translateTextEdit(edit, map)) orelse return null,
+        },
         .insert_replace_edit => |edit| .{ .insert_replace_edit = .{
             .newText = edit.newText,
             .insert = (try map.zigRangeToZy(edit.insert)) orelse return null,
@@ -6007,19 +7074,21 @@ fn translateCompletionTextEdit(text_edit: types.CompletionItem.TextEdit, map: *R
 }
 
 fn translateCompletionDefaultEditRange(
-    edit_range: lsp.types.ClientCapabilities.TextDocument.Completion.EditRange,
+    edit_range: ClientCapabilities.TextDocument.Completion.EditRange,
     map: *RequestTranslationContext,
-) OOM!?lsp.types.ClientCapabilities.TextDocument.Completion.EditRange {
+) OOM!?ClientCapabilities.TextDocument.Completion.EditRange {
     return switch (edit_range) {
         .range => |range| .{ .range = (try map.zigRangeToZy(range)) orelse return null },
-        .edit_range_with_insert_replace => |ranges| .{ .edit_range_with_insert_replace = .{
-            .insert = (try map.zigRangeToZy(ranges.insert)) orelse return null,
-            .replace = (try map.zigRangeToZy(ranges.replace)) orelse return null,
-        } },
+        .edit_range_with_insert_replace => |ranges| .{
+            .edit_range_with_insert_replace = .{
+                .insert = (try map.zigRangeToZy(ranges.insert)) orelse return null,
+                .replace = (try map.zigRangeToZy(ranges.replace)) orelse return null,
+            },
+        },
     };
 }
 
-fn translateTextEdit(edit: types.TextEdit, map: *RequestTranslationContext) OOM!?types.TextEdit {
+fn translateTextEdit(edit: TextEdit, map: *RequestTranslationContext) OOM!?TextEdit {
     return .{
         .range = (try map.zigRangeToZy(edit.range)) orelse return null,
         .newText = edit.newText,
@@ -6027,11 +7096,11 @@ fn translateTextEdit(edit: types.TextEdit, map: *RequestTranslationContext) OOM!
 }
 
 fn translateTextEdits(
-    arena: std.mem.Allocator,
-    edits: []const types.TextEdit,
+    arena: Allocator,
+    edits: []const TextEdit,
     map: *RequestTranslationContext,
-) OOM![]const types.TextEdit {
-    var translated: std.ArrayList(types.TextEdit) = .empty;
+) OOM![]const TextEdit {
+    var translated: ArrayList(TextEdit) = .empty;
     for (edits) |edit| {
         if (try translateTextEdit(edit, map)) |mapped| {
             try translated.append(arena, mapped);
@@ -6041,15 +7110,15 @@ fn translateTextEdits(
 }
 
 fn translateTextDocumentEdit(
-    arena: std.mem.Allocator,
-    edit: types.TextDocumentEdit,
+    arena: Allocator,
+    edit: TextDocumentEdit,
     map: *RequestTranslationContext,
     zig_uri: []const u8,
     zy_uri: []const u8,
-) OOM!?types.TextDocumentEdit {
+) OOM!?TextDocumentEdit {
     if (!std.mem.eql(u8, edit.textDocument.uri, zig_uri)) return edit;
 
-    var translated_edits: std.ArrayList(@TypeOf(edit.edits[0])) = .empty;
+    var translated_edits: ArrayList(@TypeOf(edit.edits[0])) = .empty;
     for (edit.edits) |document_edit| {
         switch (document_edit) {
             .text_edit => |text_edit| {
@@ -6059,12 +7128,22 @@ fn translateTextDocumentEdit(
             },
             .annotated_text_edit => |annotated| {
                 if (try translateAnnotatedTextEdit(annotated, map)) |translated| {
-                    try translated_edits.append(arena, .{ .annotated_text_edit = translated });
+                    try translated_edits.append(
+                        arena,
+                        .{
+                            .annotated_text_edit = translated,
+                        },
+                    );
                 }
             },
             .snippet_text_edit => |snippet| {
                 if (try translateSnippetTextEdit(snippet, map)) |translated| {
-                    try translated_edits.append(arena, .{ .snippet_text_edit = translated });
+                    try translated_edits.append(
+                        arena,
+                        .{
+                            .snippet_text_edit = translated,
+                        },
+                    );
                 }
             },
         }
@@ -6080,7 +7159,10 @@ fn translateTextDocumentEdit(
     };
 }
 
-fn translateAnnotatedTextEdit(edit: types.TextEdit.Annotated, map: *RequestTranslationContext) OOM!?types.TextEdit.Annotated {
+fn translateAnnotatedTextEdit(
+    edit: TextEdit.Annotated,
+    map: *RequestTranslationContext,
+) OOM!?TextEdit.Annotated {
     return .{
         .annotationId = edit.annotationId,
         .range = (try map.zigRangeToZy(edit.range)) orelse return null,
@@ -6088,7 +7170,10 @@ fn translateAnnotatedTextEdit(edit: types.TextEdit.Annotated, map: *RequestTrans
     };
 }
 
-fn translateSnippetTextEdit(edit: types.TextDocumentEdit.Snippet, map: *RequestTranslationContext) OOM!?types.TextDocumentEdit.Snippet {
+fn translateSnippetTextEdit(
+    edit: TextDocumentEdit.Snippet,
+    map: *RequestTranslationContext,
+) OOM!?TextDocumentEdit.Snippet {
     return .{
         .range = (try map.zigRangeToZy(edit.range)) orelse return null,
         .snippet = edit.snippet,
@@ -6096,7 +7181,7 @@ fn translateSnippetTextEdit(edit: types.TextDocumentEdit.Snippet, map: *RequestT
     };
 }
 
-fn checkZitron(allocator: std.mem.Allocator, io: std.Io) Error!void {
+fn checkZitron(allocator: Allocator, io: std.Io) Error!void {
     const result = try std.process.run(allocator, io, .{
         .argv = &.{ "zitron", "--version" },
         .stdout_limit = .limited(64 * 1024),
@@ -6111,9 +7196,9 @@ fn checkZitron(allocator: std.mem.Allocator, io: std.Io) Error!void {
     }
 }
 
-const zls_position_encodings = [_]types.PositionEncodingKind{.@"utf-8"};
-const zls_hover_content_formats = [_]types.MarkupKind{ .markdown, .plaintext };
-const zls_diagnostic_tags = [_]types.DiagnosticTag{ .Unnecessary, .Deprecated };
+const zls_position_encodings = [_]PositionEncodingKind{.@"utf-8"};
+const zls_hover_content_formats = [_]MarkupKind{ .markdown, .plaintext };
+const zls_diagnostic_tags = [_]DiagnosticTag{ .Unnecessary, .Deprecated };
 pub const semantic_token_types = [_][]const u8{
     "namespace",
     "type",
@@ -6159,9 +7244,9 @@ pub const semantic_token_modifiers = [_][]const u8{
     "mutable",
     "_",
 };
-const zls_semantic_token_formats = [_]types.TokenFormat{.relative};
+const zls_semantic_token_formats = [_]TokenFormat{.relative};
 
-fn zlsInitializeParams() types.InitializeParams {
+fn zlsInitializeParams() InitializeParams {
     return .{
         .processId = null,
         .clientInfo = .{ .name = "zitron-ls" },
@@ -6202,7 +7287,11 @@ fn zlsInitializeParams() types.InitializeParams {
                 .semanticTokens = .{
                     .requests = .{
                         .range = .{ .bool = true },
-                        .full = .{ .client_semantic_tokens_request_full_delta = .{ .delta = true } },
+                        .full = .{
+                            .client_semantic_tokens_request_full_delta = .{
+                                .delta = true,
+                            },
+                        },
                     },
                     .tokenTypes = &semantic_token_types,
                     .tokenModifiers = &semantic_token_modifiers,
@@ -6215,20 +7304,30 @@ fn zlsInitializeParams() types.InitializeParams {
     };
 }
 
-fn warnIfZlsSemanticTokenLegendDrift(provider: ?types.ServerCapabilities.SemanticTokensOptions) void {
+fn warnIfZlsSemanticTokenLegendDrift(
+    provider: ?ServerCapabilities.SemanticTokensOptions,
+) void {
     const legend = if (provider) |semantic_tokens| switch (semantic_tokens) {
         .semantic_tokens_options => |options| options.legend,
         .semantic_tokens_registration_options => |options| options.legend,
     } else {
-        log.warn("ZLS did not advertise semantic tokens; zitron-ls static semantic token legend may be stale", .{});
+        log.warn(
+            "ZLS did not advertise semantic tokens; " ++
+                "zitron-ls static semantic token legend may be stale",
+            .{},
+        );
         return;
     };
     if (!semanticTokenLegendMatches(legend)) {
-        log.warn("ZLS semantic token legend differs from zitron-ls static legend; token indices may need updating", .{});
+        log.warn(
+            "ZLS semantic token legend differs from zitron-ls static legend; " ++
+                "token indices may need updating",
+            .{},
+        );
     }
 }
 
-fn semanticTokenLegendMatches(legend: types.SemanticTokensLegend) bool {
+fn semanticTokenLegendMatches(legend: SemanticTokensLegend) bool {
     return stringSlicesEqual(&semantic_token_types, legend.tokenTypes) and
         stringSlicesEqual(&semantic_token_modifiers, legend.tokenModifiers);
 }
@@ -6241,7 +7340,10 @@ fn stringSlicesEqual(expected: []const []const u8, actual: []const []const u8) b
     return true;
 }
 
-fn dupeStringSlices(allocator: std.mem.Allocator, slices: []const []const u8) OOM![]const []const u8 {
+fn dupeStringSlices(
+    allocator: Allocator,
+    slices: []const []const u8,
+) OOM![]const []const u8 {
     if (slices.len == 0) return &.{};
 
     const owned = try allocator.alloc([]const u8, slices.len);
@@ -6257,20 +7359,21 @@ fn dupeStringSlices(allocator: std.mem.Allocator, slices: []const []const u8) OO
     return owned;
 }
 
-fn freeStringSlices(allocator: std.mem.Allocator, slices: []const []const u8) void {
+fn freeStringSlices(allocator: Allocator, slices: []const []const u8) void {
     if (slices.len == 0) return;
     for (slices) |slice| allocator.free(slice);
     allocator.free(slices);
 }
 
+/// Captured parser-generator output and process status.
 const ZitronResult = struct {
-    term: std.process.Child.Term,
+    term: Child.Term,
     stdout: []u8,
     stderr: []u8,
 };
 
 fn runZitron(
-    allocator: std.mem.Allocator,
+    allocator: Allocator,
     io: std.Io,
     zy_path: []const u8,
     zy_text: []const u8,
@@ -6279,7 +7382,7 @@ fn runZitron(
 }
 
 fn runZitronMode(
-    allocator: std.mem.Allocator,
+    allocator: Allocator,
     io: std.Io,
     zy_path: []const u8,
     zy_text: []const u8,
@@ -6299,7 +7402,15 @@ fn runZitronMode(
 
     var multi_reader_buffer: std.Io.File.MultiReader.Buffer(2) = undefined;
     var multi_reader: std.Io.File.MultiReader = undefined;
-    multi_reader.init(allocator, io, multi_reader_buffer.toStreams(), &.{ child.stdout.?, child.stderr.? });
+    multi_reader.init(
+        allocator,
+        io,
+        multi_reader_buffer.toStreams(),
+        &.{
+            child.stdout.?,
+            child.stderr.?,
+        },
+    );
     defer multi_reader.deinit();
 
     while (multi_reader.fill(4096, .none)) |_| {} else |err| switch (err) {
@@ -6321,24 +7432,36 @@ fn runZitronMode(
     };
 }
 
-fn filePathFromUri(allocator: std.mem.Allocator, uri: []const u8) Error![]u8 {
+fn filePathFromUri(allocator: Allocator, uri: []const u8) Error![]u8 {
     const prefix = "file://";
     if (!std.mem.startsWith(u8, uri, prefix)) return error.UnsupportedUri;
     return try allocator.dupe(u8, uri[prefix.len..]);
 }
 
-fn zigUriForZyUri(allocator: std.mem.Allocator, uri: []const u8) Error![]u8 {
+fn zigUriForZyUri(allocator: Allocator, uri: []const u8) Error![]u8 {
     const suffix = ".zy";
     if (std.mem.endsWith(u8, uri, suffix)) {
-        return try std.fmt.allocPrint(allocator, "{s}.zitron.zig", .{uri[0 .. uri.len - suffix.len]});
+        return try std.fmt.allocPrint(
+            allocator,
+            "{s}.zitron.zig",
+            .{
+                uri[0 .. uri.len - suffix.len],
+            },
+        );
     }
     return try std.fmt.allocPrint(allocator, "{s}.zitron.zig", .{uri});
 }
 
-fn parseCodeMapForTest(zy_text: []const u8, zig_text: []const u8, zy_path: []const u8) !CodeMap {
+fn parseCodeMapForTest(
+    zy_text: []const u8,
+    zig_text: []const u8,
+    zy_path: []const u8,
+) !CodeMap {
     var allocated_zy: ?[]u8 = null;
     defer if (allocated_zy) |zy| testing_allocator.free(zy);
-    const effective_zy = if (std.mem.indexOf(u8, zy_text, "// #line") == null) zy_text else zy: {
+    const effective_zy = if (std.mem.indexOf(u8, zy_text, "// #line") == null)
+        zy_text
+    else zy: {
         allocated_zy = try genericZigCodeZyForZigTest(zig_text);
         break :zy allocated_zy.?;
     };
@@ -6356,7 +7479,7 @@ fn parseCodeMapForTest(zy_text: []const u8, zig_text: []const u8, zy_path: []con
 }
 
 fn makeTestZigDocument(
-    allocator: std.mem.Allocator,
+    allocator: Allocator,
     uri: []const u8,
     version: i32,
     zy_text: []const u8,
@@ -6382,7 +7505,7 @@ fn makeTestZigDocument(
 }
 
 fn makeTestDocumentState(
-    allocator: std.mem.Allocator,
+    allocator: Allocator,
     uri: []const u8,
     version: i32,
     zy_text: []const u8,
@@ -6403,7 +7526,7 @@ fn makeTestDocumentState(
 
 fn setTestSemanticTokensCurrent(
     state: *DocumentState,
-    allocator: std.mem.Allocator,
+    allocator: Allocator,
     version: i32,
     zy_text: []const u8,
     zig_text: []const u8,
@@ -6424,7 +7547,7 @@ fn requestTranslationContextForTest(
     map: *CodeMap,
     zy_text: []const u8,
     zig_text: []const u8,
-    position: types.Position,
+    position: Position,
 ) !RequestTranslationContext {
     return .{
         .allocator = testing_allocator,
@@ -6432,7 +7555,8 @@ fn requestTranslationContextForTest(
         .document_version = 1,
         .zy_text = zy_text,
         .zig_text = zig_text,
-        .active_span_index = map.zySpanIndexForPosition(position) orelse return error.UnexpectedCodeMap,
+        .active_span_index = map.zySpanIndexForPosition(position) orelse
+            return error.UnexpectedCodeMap,
     };
 }
 
@@ -6447,7 +7571,7 @@ fn genericZigCodeZyForZigTest(zig_text: []const u8) OOM![]u8 {
         zig_line_count += 1;
     }
 
-    var zy: std.ArrayList(u8) = .empty;
+    var zy: ArrayList(u8) = .empty;
     errdefer zy.deinit(testing_allocator);
     try zy.appendSlice(testing_allocator, "%code {\n");
     for (0..max_zy_line + zig_line_count + 1) |_| {
@@ -6457,15 +7581,15 @@ fn genericZigCodeZyForZigTest(zig_text: []const u8) OOM![]u8 {
     return try zy.toOwnedSlice(testing_allocator);
 }
 
-fn parseZitronTreeForTest(zy_text: []const u8) !*ts.Tree {
-    const parser = ts.Parser.create();
+fn parseZitronTreeForTest(zy_text: []const u8) !*Tree {
+    const parser = Parser.create();
     defer parser.destroy();
     try parser.setLanguage(zitronLanguage());
     return parser.parseString(zy_text, null) orelse error.ParseFailed;
 }
 
-fn zitronLanguage() *const ts.Language {
-    return ts.Language.fromRaw(zitron_grammar.language());
+fn zitronLanguage() *const Language {
+    return Language.fromRaw(zitron_grammar.language());
 }
 
 test "code map translates zy and zig positions" {
@@ -6482,15 +7606,15 @@ test "code map translates zy and zig positions" {
     var map = try parseCodeMapForTest(zig, zig, "samples/calc.zy");
     defer map.deinit(testing_allocator);
 
-    try expectEqual(types.Position{ .line = 2, .character = 5 }, map.zyPositionToZig(.{
+    try expectEqual(Position{ .line = 2, .character = 5 }, map.zyPositionToZig(.{
         .line = 9,
         .character = 5,
     }).?);
-    try expectEqual(types.Position{ .line = 10, .character = 8 }, map.zigPositionToZy(.{
+    try expectEqual(Position{ .line = 10, .character = 8 }, map.zigPositionToZy(.{
         .line = 6,
         .character = 8,
     }).?);
-    try expectEqual(@as(?types.Position, null), map.zigPositionToZy(.{
+    try expectEqual(@as(?Position, null), map.zigPositionToZy(.{
         .line = 4,
         .character = 0,
     }));
@@ -6523,11 +7647,11 @@ test "code map extraction preserves line directive text" {
 
     try expectEqualStrings(zig, extracted);
     try expectEqual(@as(usize, 2), map.len());
-    try expectEqual(types.Position{ .line = 2, .character = 5 }, map.zyPositionToZig(.{
+    try expectEqual(Position{ .line = 2, .character = 5 }, map.zyPositionToZig(.{
         .line = 1,
         .character = 5,
     }).?);
-    try expectEqual(types.Position{ .line = 3, .character = 8 }, map.zigPositionToZy(.{
+    try expectEqual(Position{ .line = 3, .character = 8 }, map.zigPositionToZy(.{
         .line = 4,
         .character = 8,
     }).?);
@@ -6545,7 +7669,7 @@ test "code map translates only fully mapped zig ranges" {
     var map = try parseCodeMapForTest(zig, zig, "zy.zy");
     defer map.deinit(testing_allocator);
 
-    try expectEqual(types.Range{
+    try expectEqual(Range{
         .start = .{ .line = 19, .character = 2 },
         .end = .{ .line = 20, .character = 7 },
     }, (try map.zigRangeToZy(.{
@@ -6553,7 +7677,7 @@ test "code map translates only fully mapped zig ranges" {
         .end = .{ .line = 2, .character = 7 },
     })).?);
 
-    try expectEqual(@as(?types.Range, null), try map.zigRangeToZy(.{
+    try expectEqual(@as(?Range, null), try map.zigRangeToZy(.{
         .start = .{ .line = 1, .character = 0 },
         .end = .{ .line = 4, .character = 0 },
     }));
@@ -6572,7 +7696,7 @@ test "code map stores one span for a multi-line mapped range" {
 
     try expectEqual(@as(usize, 1), map.len());
     try expectEqual(@as(u32, 3), map.zig_span.items[0].line_count);
-    try expectEqual(types.Position{ .line = 21, .character = 9 }, map.zigPositionToZy(.{
+    try expectEqual(Position{ .line = 21, .character = 9 }, map.zigPositionToZy(.{
         .line = 3,
         .character = 9,
     }).?);
@@ -6589,11 +7713,11 @@ test "code map handles duplicate line directives deterministically" {
     var map = try parseCodeMapForTest(zig, zig, "zy.zy");
     defer map.deinit(testing_allocator);
 
-    try expectEqual(types.Position{ .line = 1, .character = 6 }, map.zyPositionToZig(.{
+    try expectEqual(Position{ .line = 1, .character = 6 }, map.zyPositionToZig(.{
         .line = 4,
         .character = 6,
     }).?);
-    try expectEqual(types.Position{ .line = 4, .character = 6 }, map.zigPositionToZy(.{
+    try expectEqual(Position{ .line = 4, .character = 6 }, map.zigPositionToZy(.{
         .line = 3,
         .character = 6,
     }).?);
@@ -6621,16 +7745,57 @@ test "code map stores zy and zig byte ranges" {
 
     const code_zig_span = map.zig_span.items[0];
     const code_zy_range = map.zy_range.items[0];
-    try expectEqual(@as(u32, @intCast(std.mem.indexOf(u8, zy, "{\n").? + 1)), code_zy_range.start_byte);
-    try expectEqual(@as(u32, @intCast(std.mem.indexOf(u8, zy, "}\n").?)), code_zy_range.end_byte);
-    try expectEqual(std.mem.indexOf(u8, zig, "\n\n").? + 1, code_zig_span.zig_range.start);
-    try expectEqual(std.mem.indexOf(u8, zig, "// #line 4").?, code_zig_span.zig_range.end);
+    try expectEqual(
+        @as(
+            u32,
+            @intCast(
+                std.mem.indexOf(u8, zy, "{\n").? + 1,
+            ),
+        ),
+        code_zy_range.start_byte,
+    );
+    try expectEqual(
+        @as(
+            u32,
+            @intCast(
+                std.mem.indexOf(u8, zy, "}\n").?,
+            ),
+        ),
+        code_zy_range.end_byte,
+    );
+    try expectEqual(
+        std.mem.indexOf(u8, zig, "\n\n").? + 1,
+        code_zig_span.zig_range.start,
+    );
+    try expectEqual(
+        std.mem.indexOf(u8, zig, "// #line 4").?,
+        code_zig_span.zig_range.end,
+    );
 
     const action_zig_span = map.zig_span.items[1];
     const action_zy_range = map.zy_range.items[1];
-    try expectEqual(@as(u32, @intCast(std.mem.indexOf(u8, zy, "{ result").? + 1)), action_zy_range.start_byte);
-    try expectEqual(@as(u32, @intCast(std.mem.lastIndexOfScalar(u8, zy, '}').?)), action_zy_range.end_byte);
-    try expectEqual(std.mem.indexOf(u8, zig, " result").?, action_zig_span.zig_range.start);
+    try expectEqual(
+        @as(
+            u32,
+            @intCast(
+                std.mem.indexOf(u8, zy, "{ result").? + 1,
+            ),
+        ),
+        action_zy_range.start_byte,
+    );
+    try expectEqual(
+        @as(
+            u32,
+            @intCast(
+                std.mem.lastIndexOfScalar(u8, zy, '}').?,
+            ),
+        ),
+        action_zy_range.end_byte,
+    );
+    try expectEqual(
+        std.mem.indexOf(u8, zig, " result").?,
+        action_zig_span.zig_range.start,
+    );
     try expectEqual(zig.len, action_zig_span.zig_range.end);
 }
 
@@ -6686,9 +7851,13 @@ test "directive shortcut fast mapping honors first-line zy column skew" {
     const zy_include_answer = std.mem.indexOf(u8, zy, "include_answer").?;
     const zig_include_answer = std.mem.indexOf(u8, zig, "include_answer").?;
 
-    try expectEqual(types.Range{
+    try expectEqual(Range{
         .start = lsp.offsets.indexToPosition(zig, zig_code_answer, .@"utf-8"),
-        .end = lsp.offsets.indexToPosition(zig, zig_code_answer + "code_answer".len, .@"utf-8"),
+        .end = lsp.offsets.indexToPosition(
+            zig,
+            zig_code_answer + "code_answer".len,
+            .@"utf-8",
+        ),
     }, (try zyRangeToZigRange(
         testing_allocator,
         &map,
@@ -6697,13 +7866,21 @@ test "directive shortcut fast mapping honors first-line zy column skew" {
         zig,
         .{
             .start = lsp.offsets.indexToPosition(zy, zy_code_answer, .@"utf-8"),
-            .end = lsp.offsets.indexToPosition(zy, zy_code_answer + "code_answer".len, .@"utf-8"),
+            .end = lsp.offsets.indexToPosition(
+                zy,
+                zy_code_answer + "code_answer".len,
+                .@"utf-8",
+            ),
         },
     )).?);
 
-    try expectEqual(types.Range{
+    try expectEqual(Range{
         .start = lsp.offsets.indexToPosition(zig, zig_include_answer, .@"utf-8"),
-        .end = lsp.offsets.indexToPosition(zig, zig_include_answer + "include_answer".len, .@"utf-8"),
+        .end = lsp.offsets.indexToPosition(
+            zig,
+            zig_include_answer + "include_answer".len,
+            .@"utf-8",
+        ),
     }, (try zyRangeToZigRange(
         testing_allocator,
         &map,
@@ -6712,7 +7889,11 @@ test "directive shortcut fast mapping honors first-line zy column skew" {
         zig,
         .{
             .start = lsp.offsets.indexToPosition(zy, zy_include_answer, .@"utf-8"),
-            .end = lsp.offsets.indexToPosition(zy, zy_include_answer + "include_answer".len, .@"utf-8"),
+            .end = lsp.offsets.indexToPosition(
+                zy,
+                zy_include_answer + "include_answer".len,
+                .@"utf-8",
+            ),
         },
     )).?);
     var context = RequestTranslationContext{
@@ -6730,7 +7911,7 @@ test "directive shortcut fast mapping honors first-line zy column skew" {
         2, 6, "include_answer".len, 8, 0,
     };
 
-    var arena_state = std.heap.ArenaAllocator.init(testing_allocator);
+    var arena_state = ArenaAllocator.init(testing_allocator);
     defer arena_state.deinit();
 
     const translated = try translateSemanticTokenData(
@@ -6773,11 +7954,21 @@ test "directive shortcut fast mapping clamps ranges before line directive span" 
     try map.fast_column_mapping.append(testing_allocator, true);
     try map.rebuildZyOrder(testing_allocator);
 
-    try expectEqual(types.Position{ .line = 0, .character = 0 }, map.zyPositionToZigInSpanFromText(0, zy, .{
-        .line = 0,
-        .character = 16,
-    }));
-    try expectEqual(types.Range{
+    try expectEqual(
+        Position{
+            .line = 0,
+            .character = 0,
+        },
+        map.zyPositionToZigInSpanFromText(
+            0,
+            zy,
+            .{
+                .line = 0,
+                .character = 16,
+            },
+        ),
+    );
+    try expectEqual(Range{
         .start = .{ .line = 0, .character = 0 },
         .end = .{ .line = 0, .character = 8 },
     }, (try zyRangeToZigRange(
@@ -6812,8 +8003,10 @@ test "code map reports optimized-away code blocks as unmapped" {
     var map = try parseCodeMapForTest(zy, zig, "zy.zy");
     defer map.deinit(testing_allocator);
 
-    const mapped_range = (zigCodeSpanForLine(zy, tree.rootNode(), 1) orelse return error.UnexpectedCodeMap).range;
-    const unmapped_range = (zigCodeSpanForLine(zy, tree.rootNode(), 4) orelse return error.UnexpectedCodeMap).range;
+    const mapped_range = (zigCodeSpanForLine(zy, tree.rootNode(), 1) orelse
+        return error.UnexpectedCodeMap).range;
+    const unmapped_range = (zigCodeSpanForLine(zy, tree.rootNode(), 4) orelse
+        return error.UnexpectedCodeMap).range;
     try std.testing.expect(map.indexForZyRange(mapped_range) != null);
     try expectEqual(@as(?usize, null), map.indexForZyRange(unmapped_range));
 }
@@ -6835,14 +8028,16 @@ test "alias code block rename refuses unmapped zy blocks" {
 
     const tree = try parseZitronTreeForTest(zy);
     defer tree.destroy();
-    const mapped_range = (zigCodeSpanForLine(zy, tree.rootNode(), 1) orelse return error.UnexpectedCodeMap).range;
-    const unmapped_range = (zigCodeSpanForLine(zy, tree.rootNode(), 4) orelse return error.UnexpectedCodeMap).range;
+    const mapped_range = (zigCodeSpanForLine(zy, tree.rootNode(), 1) orelse
+        return error.UnexpectedCodeMap).range;
+    const unmapped_range = (zigCodeSpanForLine(zy, tree.rootNode(), 4) orelse
+        return error.UnexpectedCodeMap).range;
     var map = try parseCodeMapForTest(zy, zig, "zy.zy");
     errdefer map.deinit(testing_allocator);
 
     var middleware: Middleware = .{
         .allocator = testing_allocator,
-        .io = std.Options.debug_io,
+        .io = Options.debug_io,
         .diagnostics_context = null,
         .diagnostics_publisher = null,
         .documents_mutex = .init,
@@ -6886,7 +8081,7 @@ test "alias code block rename refuses unmapped zy blocks" {
         middleware.documents.deinit(testing_allocator);
     }
 
-    var arena_state = std.heap.ArenaAllocator.init(testing_allocator);
+    var arena_state = ArenaAllocator.init(testing_allocator);
     defer arena_state.deinit();
     const edits = try middleware.aliasCodeBlockRenameEdits(
         arena_state.allocator(),
@@ -6896,7 +8091,7 @@ test "alias code block rename refuses unmapped zy blocks" {
         &.{ mapped_range, unmapped_range },
         .@"utf-8",
     );
-    try expectEqual(@as(?[]const types.TextEdit, null), edits);
+    try expectEqual(@as(?[]const TextEdit, null), edits);
 
     const removed = middleware.documents.fetchRemove(uri).?;
     testing_allocator.free(removed.key);
@@ -6907,14 +8102,18 @@ test "alias code block rename refuses unmapped zy blocks" {
 
 test "ZLS initialize advertises snippet completion support" {
     const params = zlsInitializeParams();
-    const text_document = params.capabilities.textDocument orelse return error.UnexpectedCapability;
+    const text_document = params.capabilities.textDocument orelse
+        return error.UnexpectedCapability;
     const completion = text_document.completion orelse return error.UnexpectedCapability;
-    const completion_item = completion.completionItem orelse return error.UnexpectedCapability;
+    const completion_item = completion.completionItem orelse
+        return error.UnexpectedCapability;
 
     try std.testing.expect(completion_item.snippetSupport orelse false);
 
-    const signature_help = text_document.signatureHelp orelse return error.UnexpectedCapability;
-    const signature_information = signature_help.signatureInformation orelse return error.UnexpectedCapability;
+    const signature_help = text_document.signatureHelp orelse
+        return error.UnexpectedCapability;
+    const signature_information = signature_help.signatureInformation orelse
+        return error.UnexpectedCapability;
     try std.testing.expect(signature_help.contextSupport orelse false);
     try std.testing.expect(signature_information.activeParameterSupport orelse false);
 }
@@ -6924,7 +8123,7 @@ test "forward requests return null while generation has errors" {
     const zy = "%code { broken }";
     var middleware: Middleware = .{
         .allocator = testing_allocator,
-        .io = std.Options.debug_io,
+        .io = Options.debug_io,
         .diagnostics_context = null,
         .diagnostics_publisher = null,
         .documents_mutex = .init,
@@ -6941,30 +8140,37 @@ test "forward requests return null while generation has errors" {
         .enabled => |mware| {
             const key = try testing_allocator.dupe(u8, uri);
             errdefer testing_allocator.free(key);
-            try mware.documents.put(testing_allocator, key, .{
-                .current = .{
-                    .generation_id = 1,
-                    .zy_uri = try testing_allocator.dupe(u8, uri),
-                    .zy_path = try testing_allocator.dupe(u8, "zy.zy"),
-                    .zy_text = try testing_allocator.dupe(u8, zy),
-                    .zig_uri = try zigUriForZyUri(testing_allocator, uri),
-                    .zig_text = try testing_allocator.dupe(u8, ""),
-                    .code_map = .empty,
-                    .generation_error = try testing_allocator.dupe(u8, "generation failed"),
-                    .grammar_diagnostics = &.{},
-                    .zls_diagnostics = &.{},
-                    .zls_diagnostics_version = null,
-                    .version = 1,
+            try mware.documents.put(
+                testing_allocator,
+                key,
+                .{
+                    .current = .{
+                        .generation_id = 1,
+                        .zy_uri = try testing_allocator.dupe(u8, uri),
+                        .zy_path = try testing_allocator.dupe(u8, "zy.zy"),
+                        .zy_text = try testing_allocator.dupe(u8, zy),
+                        .zig_uri = try zigUriForZyUri(testing_allocator, uri),
+                        .zig_text = try testing_allocator.dupe(u8, ""),
+                        .code_map = .empty,
+                        .generation_error = try testing_allocator.dupe(
+                            u8,
+                            "generation failed",
+                        ),
+                        .grammar_diagnostics = &.{},
+                        .zls_diagnostics = &.{},
+                        .zls_diagnostics_version = null,
+                        .version = 1,
+                    },
+                    .latest_requested_version = 1,
+                    .in_flight_version = null,
+                    .opened = false,
+                    .zls_synced_generation_id = null,
+                    .code_map_spare = .empty,
+                    .semantic_tokens_current = null,
+                    .semantic_tokens = .empty,
+                    .next_semantic_tokens_result_id = 1,
                 },
-                .latest_requested_version = 1,
-                .in_flight_version = null,
-                .opened = false,
-                .zls_synced_generation_id = null,
-                .code_map_spare = .empty,
-                .semantic_tokens_current = null,
-                .semantic_tokens = .empty,
-                .next_semantic_tokens_result_id = 1,
-            });
+            );
         },
     }
     defer switch (zig_middleware.mode) {
@@ -6978,36 +8184,40 @@ test "forward requests return null while generation has errors" {
         },
     };
 
-    var arena_state = std.heap.ArenaAllocator.init(testing_allocator);
+    var arena_state = ArenaAllocator.init(testing_allocator);
     defer arena_state.deinit();
 
-    const completion_result = try zig_middleware.forwardCompletion(arena_state.allocator(), uri, .{
-        .textDocument = .{ .uri = uri },
-        .position = .{ .line = 0, .character = 0 },
-    });
+    const completion_result =
+        try zig_middleware.forwardCompletion(arena_state.allocator(), uri, .{
+            .textDocument = .{ .uri = uri },
+            .position = .{ .line = 0, .character = 0 },
+        });
     try std.testing.expect(completion_result == null);
 
     try std.testing.expect(@hasDecl(ZigMiddleware, "forwardSignatureHelp"));
-    const signature_help_result = try zig_middleware.forwardSignatureHelp(arena_state.allocator(), uri, .{
-        .textDocument = .{ .uri = uri },
-        .position = .{ .line = 0, .character = 0 },
-    });
+    const signature_help_result =
+        try zig_middleware.forwardSignatureHelp(arena_state.allocator(), uri, .{
+            .textDocument = .{ .uri = uri },
+            .position = .{ .line = 0, .character = 0 },
+        });
     try std.testing.expect(signature_help_result == null);
 
-    const inlay_result = try zig_middleware.forwardInlayHint(arena_state.allocator(), uri, .{
-        .textDocument = .{ .uri = uri },
-        .range = .{
-            .start = .{ .line = 0, .character = 0 },
-            .end = .{ .line = 0, .character = 16 },
-        },
-    });
+    const inlay_result =
+        try zig_middleware.forwardInlayHint(arena_state.allocator(), uri, .{
+            .textDocument = .{ .uri = uri },
+            .range = .{
+                .start = .{ .line = 0, .character = 0 },
+                .end = .{ .line = 0, .character = 16 },
+            },
+        });
     try std.testing.expect(inlay_result == null);
 
     try std.testing.expect(@hasDecl(ZigMiddleware, "forwardDocumentHighlight"));
-    const highlight_result = try zig_middleware.forwardDocumentHighlight(arena_state.allocator(), uri, .{
-        .textDocument = .{ .uri = uri },
-        .position = .{ .line = 0, .character = 0 },
-    });
+    const highlight_result =
+        try zig_middleware.forwardDocumentHighlight(arena_state.allocator(), uri, .{
+            .textDocument = .{ .uri = uri },
+            .position = .{ .line = 0, .character = 0 },
+        });
     try std.testing.expect(highlight_result == null);
 }
 
@@ -7020,12 +8230,7 @@ test "nonzero Zitron exit can continue with stdout" {
 
 test "Zitron stderr diagnostics become line-start LSP diagnostics" {
     const stderr =
-        \\src/edn/edn.zy:349: Rule RHS alias "Mcdr" does not match rule impl's "P".
-        \\src/edn/edn.zy:349: There is no prior rule upon which to attach the code fragment which begins on this line
-        \\not a diagnostic
-        \\src/edn/edn.zy:172: Alias P for "pair(P)" is never used.
-        \\
-    ;
+        zitron_stderr_diagnostics_become_line_start_lsp_diagnostics_text_1;
 
     const diagnostics = try parseZitronDiagnostics(testing_allocator, stderr);
     defer freeStoredDiagnostics(testing_allocator, diagnostics);
@@ -7034,15 +8239,25 @@ test "Zitron stderr diagnostics become line-start LSP diagnostics" {
     try expectEqual(@as(u32, 348), diagnostics[0].range.start.line);
     try expectEqual(@as(u32, 0), diagnostics[0].range.start.character);
     try expectEqual(diagnostics[0].range.start, diagnostics[0].range.end);
-    try expectEqual(types.Diagnostic.Severity.Error, diagnostics[0].severity.?);
+    try expectEqual(Diagnostic.Severity.Error, diagnostics[0].severity.?);
     try expectEqualStrings("zitron", diagnostics[0].source.?);
-    try expectEqualStrings("Rule RHS alias \"Mcdr\" does not match rule impl's \"P\".", diagnosticMessage(diagnostics[0]));
+    try expectEqualStrings(
+        "Rule RHS alias \"Mcdr\" does not match rule impl's \"P\".",
+        diagnosticMessage(diagnostics[0]),
+    );
 
     try expectEqual(@as(u32, 348), diagnostics[1].range.start.line);
-    try expectEqualStrings("There is no prior rule upon which to attach the code fragment which begins on this line", diagnosticMessage(diagnostics[1]));
+    try expectEqualStrings(
+        "There is no prior rule upon which to attach " ++
+            "the code fragment which begins on this line",
+        diagnosticMessage(diagnostics[1]),
+    );
 
     try expectEqual(@as(u32, 171), diagnostics[2].range.start.line);
-    try expectEqualStrings("Alias P for \"pair(P)\" is never used.", diagnosticMessage(diagnostics[2]));
+    try expectEqualStrings(
+        "Alias P for \"pair(P)\" is never used.",
+        diagnosticMessage(diagnostics[2]),
+    );
 }
 
 test "conflict counts become line one errors and reject non-summary text" {
@@ -7053,7 +8268,7 @@ test "conflict counts become line one errors and reject non-summary text" {
     defer freeStoredDiagnostics(testing_allocator, diagnostics);
     try expectEqual(@as(usize, 1), diagnostics.len);
     try expectEqual(@as(u32, 0), diagnostics[0].range.start.line);
-    try expectEqual(types.Diagnostic.Severity.Error, diagnostics[0].severity.?);
+    try expectEqual(Diagnostic.Severity.Error, diagnostics[0].severity.?);
     try expectEqualStrings("9 parsing conflicts", diagnosticMessage(diagnostics[0]));
     try std.testing.expect(hasConflictSummary(diagnostics));
 }
@@ -7085,32 +8300,75 @@ const test_conflict_report =
 ;
 
 test "conflict explanations locate rules and omit derivation trees" {
-    const diagnostics = try parseConflictDiagnostics(testing_allocator, test_conflict_report, "/tmp/a:b.zy", "\n\n\n");
+    const diagnostics = try parseConflictDiagnostics(
+        testing_allocator,
+        test_conflict_report,
+        "/tmp/a:b.zy",
+        "\n\n\n",
+    );
     defer freeStoredDiagnostics(testing_allocator, diagnostics);
     try expectEqual(@as(usize, 3), diagnostics.len);
     try expectEqual(@as(u32, 1), diagnostics[0].range.start.line);
     try expectEqual(@as(u32, 1), diagnostics[1].range.start.line);
     try expectEqual(@as(u32, 2), diagnostics[2].range.start.line);
-    try std.testing.expect(std.mem.indexOf(u8, diagnosticMessage(diagnostics[0]), "Unifying counterexample:") != null);
-    try std.testing.expect(std.mem.indexOf(u8, diagnosticMessage(diagnostics[1]), "Search limit reached") != null);
+    try std.testing.expect(
+        std.mem.indexOf(
+            u8,
+            diagnosticMessage(diagnostics[0]),
+            "Unifying counterexample:",
+        ) != null,
+    );
+    try std.testing.expect(
+        std.mem.indexOf(
+            u8,
+            diagnosticMessage(diagnostics[1]),
+            "Search limit reached",
+        ) != null,
+    );
     for (diagnostics) |diagnostic| {
-        try expectEqual(types.Diagnostic.Severity.Error, diagnostic.severity.?);
-        try std.testing.expect(std.mem.indexOf(u8, diagnosticMessage(diagnostic), "derivation:") == null);
+        try expectEqual(Diagnostic.Severity.Error, diagnostic.severity.?);
+        try std.testing.expect(
+            std.mem.indexOf(
+                u8,
+                diagnosticMessage(diagnostic),
+                "derivation:",
+            ) == null,
+        );
     }
-    const crlf = try std.mem.replaceOwned(u8, testing_allocator, test_conflict_report, "\n", "\r\n");
+    const crlf = try std.mem.replaceOwned(
+        u8,
+        testing_allocator,
+        test_conflict_report,
+        "\n",
+        "\r\n",
+    );
     defer testing_allocator.free(crlf);
-    const windows = try parseConflictDiagnostics(testing_allocator, crlf, "/tmp/a:b.zy", "\n\n\n");
+    const windows = try parseConflictDiagnostics(
+        testing_allocator,
+        crlf,
+        "/tmp/a:b.zy",
+        "\n\n\n",
+    );
     defer freeStoredDiagnostics(testing_allocator, windows);
     try expectEqual(diagnostics.len, windows.len);
 }
 
-fn testConflictAllocations(allocator: std.mem.Allocator) !void {
-    const diagnostics = try parseConflictDiagnostics(allocator, test_conflict_report, "/tmp/a:b.zy", "\n\n\n");
+fn testConflictAllocations(allocator: Allocator) !void {
+    const diagnostics = try parseConflictDiagnostics(
+        allocator,
+        test_conflict_report,
+        "/tmp/a:b.zy",
+        "\n\n\n",
+    );
     defer freeStoredDiagnostics(allocator, diagnostics);
 }
 
 test "conflict report allocation failures release partial diagnostics" {
-    try std.testing.checkAllAllocationFailures(testing_allocator, testConflictAllocations, .{});
+    try std.testing.checkAllAllocationFailures(
+        testing_allocator,
+        testConflictAllocations,
+        .{},
+    );
 }
 
 test "conflict invalidation blocks old results if the document update never completes" {
@@ -7119,7 +8377,12 @@ test "conflict invalidation blocks old results if the document update never comp
         count: usize = 0,
         version: ?i32 = null,
 
-        fn publish(context: *anyopaque, _: []const u8, version: ?i32, diagnostics: []const types.Diagnostic) void {
+        fn publish(
+            context: *anyopaque,
+            _: []const u8,
+            version: ?i32,
+            diagnostics: []const Diagnostic,
+        ) void {
             const capture: *@This() = @ptrCast(@alignCast(context));
             capture.publications += 1;
             capture.count = diagnostics.len;
@@ -7129,7 +8392,7 @@ test "conflict invalidation blocks old results if the document update never comp
     var capture: Capture = .{};
     var mware: Middleware = .{
         .allocator = testing_allocator,
-        .io = std.Options.debug_io,
+        .io = Options.debug_io,
         .diagnostics_context = &capture,
         .diagnostics_publisher = Capture.publish,
         .documents_mutex = .init,
@@ -7151,7 +8414,13 @@ test "conflict invalidation blocks old results if the document update never comp
     try expectEqual(@as(usize, 1), capture.publications);
     try expectEqual(@as(usize, 0), capture.count);
     try expectEqual(@as(?i32, 2), capture.version);
-    try mware.finishConflictReport(job, try parseZitronDiagnostics(testing_allocator, "1 parsing conflicts"));
+    try mware.finishConflictReport(
+        job,
+        try parseZitronDiagnostics(
+            testing_allocator,
+            "1 parsing conflicts",
+        ),
+    );
     try mware.publishDiagnosticsLocked(uri, 1);
     try expectEqual(@as(usize, 1), capture.publications);
 }
@@ -7166,10 +8435,11 @@ test "ZLS diagnostics translate to zy ranges and default zy" {
         \\// #line 1 zy.zy
         \\    const result: MissingType = value;
     ;
-    const missing_start = std.mem.indexOf(u8, zig, "MissingType") orelse return error.NeedleNotFound;
+    const missing_start = std.mem.indexOf(u8, zig, "MissingType") orelse
+        return error.NeedleNotFound;
     const missing_end = missing_start + "MissingType".len;
-    const tags = [_]types.Diagnostic.Tag{.Unnecessary};
-    const zls_diagnostics = [_]types.Diagnostic{
+    const tags = [_]Diagnostic.Tag{.Unnecessary};
+    const zls_diagnostics = [_]Diagnostic{
         .{
             .range = .{
                 .start = lsp.offsets.indexToPosition(zig, missing_start, .@"utf-8"),
@@ -7210,21 +8480,34 @@ test "ZLS diagnostics translate to zy ranges and default zy" {
     };
     defer doc.deinit(testing_allocator);
 
-    const translated = try translateZlsDiagnostics(testing_allocator, &doc, &zls_diagnostics);
+    const translated = try translateZlsDiagnostics(
+        testing_allocator,
+        &doc,
+        &zls_diagnostics,
+    );
     defer freeStoredDiagnostics(testing_allocator, translated);
 
     try expectEqual(@as(usize, 1), translated.len);
     try expectEqual(@as(u32, 1), translated[0].range.start.line);
-    try expectEqual(types.Diagnostic.Severity.Warning, translated[0].severity.?);
+    try expectEqual(Diagnostic.Severity.Warning, translated[0].severity.?);
     try expectEqualStrings("zls", translated[0].source.?);
-    try expectEqualStrings("use of undeclared identifier 'MissingType'", diagnosticMessage(translated[0]));
+    try expectEqualStrings(
+        "use of undeclared identifier 'MissingType'",
+        diagnosticMessage(translated[0]),
+    );
     try expectEqualStrings("zls-code", translated[0].code.?.string);
     try expectEqual(@as(usize, 1), translated[0].tags.?.len);
-    try expectEqual(types.Diagnostic.Tag.Unnecessary, translated[0].tags.?[0]);
+    try expectEqual(Diagnostic.Tag.Unnecessary, translated[0].tags.?[0]);
 }
 
 test "document state resolves current generation by version" {
-    var state = try makeTestDocumentState(testing_allocator, "file:///zy.zy", 1, "zy", "zig");
+    var state = try makeTestDocumentState(
+        testing_allocator,
+        "file:///zy.zy",
+        1,
+        "zy",
+        "zig",
+    );
     defer state.deinit(testing_allocator);
 
     try std.testing.expect(state.currentForVersion(1) != null);
@@ -7232,7 +8515,13 @@ test "document state resolves current generation by version" {
 }
 
 test "document state rejects version-null diagnostics while generation is in flight" {
-    var state = try makeTestDocumentState(testing_allocator, "file:///zy.zy", 1, "zy", "zig");
+    var state = try makeTestDocumentState(
+        testing_allocator,
+        "file:///zy.zy",
+        1,
+        "zy",
+        "zig",
+    );
     defer state.deinit(testing_allocator);
 
     state.zls_synced_generation_id = state.current.?.generation_id;
@@ -7240,8 +8529,14 @@ test "document state rejects version-null diagnostics while generation is in fli
     try std.testing.expect(state.currentForVersion(null) == null);
 }
 
-test "document state accepts version-null diagnostics when current generation was synced" {
-    var state = try makeTestDocumentState(testing_allocator, "file:///zy.zy", 1, "zy", "zig");
+test "synced document state accepts version-null diagnostics" {
+    var state = try makeTestDocumentState(
+        testing_allocator,
+        "file:///zy.zy",
+        1,
+        "zy",
+        "zig",
+    );
     defer state.deinit(testing_allocator);
 
     state.zls_synced_generation_id = state.current.?.generation_id;
@@ -7252,7 +8547,7 @@ test "ZLS diagnostics for stale generation do not replace current diagnostics" {
     const uri = "file:///zy.zy";
     var middleware: Middleware = .{
         .allocator = testing_allocator,
-        .io = std.Options.debug_io,
+        .io = Options.debug_io,
         .diagnostics_context = null,
         .diagnostics_publisher = null,
         .documents_mutex = .init,
@@ -7286,7 +8581,12 @@ test "ZLS diagnostics for stale generation do not replace current diagnostics" {
         \\  "diagnostics": []
         \\}
     ;
-    const parsed = try std.json.parseFromSlice(std.json.Value, testing_allocator, params_json, .{});
+    const parsed = try std.json.parseFromSlice(
+        Value,
+        testing_allocator,
+        params_json,
+        .{},
+    );
     defer parsed.deinit();
 
     const published = try middleware.handleZlsDiagnostics(parsed.value);
@@ -7311,7 +8611,7 @@ test "ZLS diagnostics with null version publish after repeated current syncs" {
 
     var middleware: Middleware = .{
         .allocator = testing_allocator,
-        .io = std.Options.debug_io,
+        .io = Options.debug_io,
         .diagnostics_context = null,
         .diagnostics_publisher = null,
         .documents_mutex = .init,
@@ -7323,7 +8623,17 @@ test "ZLS diagnostics with null version publish after repeated current syncs" {
     };
     const key = try testing_allocator.dupe(u8, uri);
     errdefer testing_allocator.free(key);
-    try middleware.documents.put(testing_allocator, key, try makeTestDocumentState(testing_allocator, uri, 2, zy, zig));
+    try middleware.documents.put(
+        testing_allocator,
+        key,
+        try makeTestDocumentState(
+            testing_allocator,
+            uri,
+            2,
+            zy,
+            zig,
+        ),
+    );
     defer {
         const removed = middleware.documents.fetchRemove(uri).?;
         testing_allocator.free(removed.key);
@@ -7351,7 +8661,12 @@ test "ZLS diagnostics with null version publish after repeated current syncs" {
         \\  }]
         \\}
     ;
-    const parsed = try std.json.parseFromSlice(std.json.Value, testing_allocator, params_json, .{});
+    const parsed = try std.json.parseFromSlice(
+        Value,
+        testing_allocator,
+        params_json,
+        .{},
+    );
     defer parsed.deinit();
 
     const published = (try middleware.handleZlsDiagnostics(parsed.value)).?;
@@ -7363,7 +8678,12 @@ test "ZLS diagnostics with null version publish after repeated current syncs" {
     const current = state.currentForVersion(2).?;
     try expectEqual(@as(usize, 1), current.zls_diagnostics.len);
     try expectEqual(@as(i32, 2), current.zls_diagnostics_version.?);
-    try expectEqualStrings("use of undeclared identifier 'MissingType'", diagnosticMessage(current.zls_diagnostics[0]));
+    try expectEqualStrings(
+        "use of undeclared identifier 'MissingType'",
+        diagnosticMessage(
+            current.zls_diagnostics[0],
+        ),
+    );
 }
 
 test "request span translator applies zy column offset" {
@@ -7377,7 +8697,11 @@ test "request span translator applies zy column offset" {
 
     var map = try parseCodeMapForTest(zy, zig, "zy.zy");
     defer map.deinit(testing_allocator);
-    const zy_position = lsp.offsets.indexToPosition(zy, std.mem.indexOf(u8, zy, "result").?, .@"utf-8");
+    const zy_position = lsp.offsets.indexToPosition(
+        zy,
+        std.mem.indexOf(u8, zy, "result").?,
+        .@"utf-8",
+    );
     const translator = try map.spanTranslator(
         testing_allocator,
         0,
@@ -7386,10 +8710,12 @@ test "request span translator applies zy column offset" {
         map.zySpanIndexForPosition(zy_position) orelse return error.UnexpectedCodeMap,
     );
 
-    try expectEqual(types.Position{
+    try expectEqual(Position{
         .line = 1,
         .character = @intCast(std.mem.indexOf(u8, " result = token;", "result").?),
-    }, sharedPosition(translator.zyPositionToZig(zy_position)) orelse return error.UnexpectedCodeMap);
+    }, sharedPosition(
+        translator.zyPositionToZig(zy_position),
+    ) orelse return error.UnexpectedCodeMap);
 }
 
 test "request span translator nulls mutated zig aliases" {
@@ -7403,7 +8729,15 @@ test "request span translator nulls mutated zig aliases" {
 
     var map = try parseCodeMapForTest(zy, zig, "zy.zy");
     defer map.deinit(testing_allocator);
-    const zy_position = lsp.offsets.indexToPosition(zy, std.mem.indexOf(u8, zy, "pik_elist_append").?, .@"utf-8");
+    const zy_position = lsp.offsets.indexToPosition(
+        zy,
+        std.mem.indexOf(
+            u8,
+            zy,
+            "pik_elist_append",
+        ).?,
+        .@"utf-8",
+    );
     const translator = try map.spanTranslator(
         testing_allocator,
         0,
@@ -7412,13 +8746,33 @@ test "request span translator nulls mutated zig aliases" {
         map.zySpanIndexForPosition(zy_position) orelse return error.UnexpectedCodeMap,
     );
 
-    try expectEqual(types.Position{
+    try expectEqual(Position{
         .line = 1,
-        .character = @intCast(std.mem.indexOf(u8, zig, "pik_elist_append").? - std.mem.lastIndexOfScalar(u8, zig[0..std.mem.indexOf(u8, zig, "pik_elist_append").?], '\n').? - 1),
-    }, sharedPosition(translator.zyPositionToZig(zy_position)) orelse return error.UnexpectedCodeMap);
+        .character = @intCast(
+            std.mem.indexOf(
+                u8,
+                zig,
+                "pik_elist_append",
+            ).? - std.mem.lastIndexOfScalar(
+                u8,
+                zig[0..std.mem.indexOf(
+                    u8,
+                    zig,
+                    "pik_elist_append",
+                ).?],
+                '\n',
+            ).? - 1,
+        ),
+    }, sharedPosition(
+        translator.zyPositionToZig(zy_position),
+    ) orelse return error.UnexpectedCodeMap);
 
     try expectEqual(
-        lsp.offsets.indexToPosition(zig, std.mem.indexOf(u8, zig, "yygotominor").?, .@"utf-8"),
+        lsp.offsets.indexToPosition(
+            zig,
+            std.mem.indexOf(u8, zig, "yygotominor").?,
+            .@"utf-8",
+        ),
         sharedPosition(translator.zyPositionToZig(lsp.offsets.indexToPosition(
             zy,
             std.mem.indexOf(u8, zy, "A =").?,
@@ -7427,8 +8781,16 @@ test "request span translator nulls mutated zig aliases" {
     );
 
     try std.testing.expect(translator.zigRangeToZy(.{
-        .start = lsp.offsets.indexToPosition(zig, std.mem.indexOf(u8, zig, "yygotominor").?, .@"utf-8"),
-        .end = lsp.offsets.indexToPosition(zig, std.mem.indexOf(u8, zig, " =").?, .@"utf-8"),
+        .start = lsp.offsets.indexToPosition(
+            zig,
+            std.mem.indexOf(u8, zig, "yygotominor").?,
+            .@"utf-8",
+        ),
+        .end = lsp.offsets.indexToPosition(
+            zig,
+            std.mem.indexOf(u8, zig, " =").?,
+            .@"utf-8",
+        ),
     }) == null);
 }
 
@@ -7461,13 +8823,14 @@ test "request span translator maps zig alias boundary points" {
 
     try expectEqual(
         zy_position,
-        sharedPosition(translator.zigPositionToZy(zig_position)) orelse return error.UnexpectedCodeMap,
+        sharedPosition(
+            translator.zigPositionToZy(zig_position),
+        ) orelse return error.UnexpectedCodeMap,
     );
-    try std.testing.expect(sharedPosition(translator.zigPositionToZy(lsp.offsets.indexToPosition(
-        zig,
-        zig_alias + 1,
-        .@"utf-8",
-    ))) == null);
+    const inside_alias = lsp.offsets.indexToPosition(zig, zig_alias + 1, .@"utf-8");
+    try std.testing.expect(
+        sharedPosition(translator.zigPositionToZy(inside_alias)) == null,
+    );
     try std.testing.expect(translator.zigRangeToZy(.{
         .start = zig_position,
         .end = lsp.offsets.indexToPosition(zig, zig_alias + "yymsp".len, .@"utf-8"),
@@ -7479,17 +8842,18 @@ test "request span translator maps zig alias boundary points" {
         .document_version = 0,
         .zy_text = zy,
         .zig_text = zig,
-        .active_span_index = map.zySpanIndexForPosition(zy_position) orelse return error.UnexpectedCodeMap,
+        .active_span_index = map.zySpanIndexForPosition(zy_position) orelse
+            return error.UnexpectedCodeMap,
     };
     defer context.deinit();
 
-    const hints = [_]types.InlayHint{.{
+    const hints = [_]InlayHint{.{
         .position = zig_position,
         .label = .{ .string = "obj:" },
         .kind = .Parameter,
     }};
 
-    var arena_state = std.heap.ArenaAllocator.init(testing_allocator);
+    var arena_state = ArenaAllocator.init(testing_allocator);
     defer arena_state.deinit();
 
     const translated = try translateInlayHints(
@@ -7515,7 +8879,7 @@ test "alias code block rename edits come from zy-side deletes" {
 
     var map = try parseCodeMapForTest(zy, zig, "zy.zy");
     defer map.deinit(testing_allocator);
-    var arena_state = std.heap.ArenaAllocator.init(testing_allocator);
+    var arena_state = ArenaAllocator.init(testing_allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -7529,9 +8893,9 @@ test "alias code block rename edits come from zy-side deletes" {
     );
     defer difference.deinit(testing_allocator);
 
-    var edits: std.ArrayList(types.TextEdit) = .empty;
+    var edits: ArrayList(TextEdit) = .empty;
     defer edits.deinit(arena);
-    var seen_starts: std.AutoHashMapUnmanaged(usize, void) = .empty;
+    var seen_starts: AutoHashMapUnmanaged(usize, void) = .empty;
     defer seen_starts.deinit(arena);
     try appendAliasRenameEditsFromDiff(
         arena,
@@ -7548,7 +8912,14 @@ test "alias code block rename edits come from zy-side deletes" {
     );
 
     try expectEqual(@as(usize, 1), edits.items.len);
-    try expectEqualStrings("@X", lsp.offsets.rangeToSlice(zy, edits.items[0].range, .@"utf-8"));
+    try expectEqualStrings(
+        "@X",
+        lsp.offsets.rangeToSlice(
+            zy,
+            edits.items[0].range,
+            .@"utf-8",
+        ),
+    );
     try expectEqualStrings("@Item", edits.items[0].newText);
 }
 
@@ -7563,7 +8934,7 @@ test "alias code block rename catches lhs aliases matched inside zig types" {
 
     var map = try parseCodeMapForTest(zy, zig, "zy.zy");
     defer map.deinit(testing_allocator);
-    var arena_state = std.heap.ArenaAllocator.init(testing_allocator);
+    var arena_state = ArenaAllocator.init(testing_allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -7577,9 +8948,9 @@ test "alias code block rename catches lhs aliases matched inside zig types" {
     );
     defer difference.deinit(testing_allocator);
 
-    var edits: std.ArrayList(types.TextEdit) = .empty;
+    var edits: ArrayList(TextEdit) = .empty;
     defer edits.deinit(arena);
-    var seen_starts: std.AutoHashMapUnmanaged(usize, void) = .empty;
+    var seen_starts: AutoHashMapUnmanaged(usize, void) = .empty;
     defer seen_starts.deinit(arena);
     try appendAliasRenameEditsFromDiff(
         arena,
@@ -7596,7 +8967,14 @@ test "alias code block rename catches lhs aliases matched inside zig types" {
     );
 
     try expectEqual(@as(usize, 1), edits.items.len);
-    try expectEqualStrings("F", lsp.offsets.rangeToSlice(zy, edits.items[0].range, .@"utf-8"));
+    try expectEqualStrings(
+        "F",
+        lsp.offsets.rangeToSlice(
+            zy,
+            edits.items[0].range,
+            .@"utf-8",
+        ),
+    );
     try expectEqualStrings("FormValue", edits.items[0].newText);
     try expectEqual(
         std.mem.indexOf(u8, zy, "F =").?,
@@ -7618,8 +8996,19 @@ test "request span translator handles zig line directive after action" {
     var map = try parseCodeMapForTest(zy, zig, "zy.zy");
     defer map.deinit(testing_allocator);
     try expectEqual(@as(usize, 1), map.len());
-    try expectEqual(std.mem.indexOf(u8, zig, "// #line 200").?, map.zig_span.items[0].zig_range.end);
-    const zy_position = lsp.offsets.indexToPosition(zy, std.mem.indexOf(u8, zy, "pik_elist_append").?, .@"utf-8");
+    try expectEqual(
+        std.mem.indexOf(u8, zig, "// #line 200").?,
+        map.zig_span.items[0].zig_range.end,
+    );
+    const zy_position = lsp.offsets.indexToPosition(
+        zy,
+        std.mem.indexOf(
+            u8,
+            zy,
+            "pik_elist_append",
+        ).?,
+        .@"utf-8",
+    );
     const translator = try map.spanTranslator(
         testing_allocator,
         0,
@@ -7654,27 +9043,36 @@ test "request translation context maps reference ranges in other spans" {
 
     var map = try parseCodeMapForTest(zy, zig, "zy.zy");
     defer map.deinit(testing_allocator);
-    const active_position = lsp.offsets.indexToPosition(zy, std.mem.indexOf(u8, zy, "pik_render").?, .@"utf-8");
+    const active_position = lsp.offsets.indexToPosition(
+        zy,
+        std.mem.indexOf(u8, zy, "pik_render").?,
+        .@"utf-8",
+    );
     var context = RequestTranslationContext{
         .allocator = testing_allocator,
         .map = &map,
         .document_version = 0,
         .zy_text = zy,
         .zig_text = zig,
-        .active_span_index = map.zySpanIndexForPosition(active_position) orelse return error.UnexpectedCodeMap,
+        .active_span_index = map.zySpanIndexForPosition(active_position) orelse
+            return error.UnexpectedCodeMap,
     };
     defer context.deinit();
 
     const zig_call = std.mem.indexOf(u8, zig, "pik_elist_append").?;
-    const locations = [_]types.Location{.{
+    const locations = [_]Location{.{
         .uri = "file:///zy.zitron.zig",
         .range = .{
             .start = lsp.offsets.indexToPosition(zig, zig_call, .@"utf-8"),
-            .end = lsp.offsets.indexToPosition(zig, zig_call + "pik_elist_append".len, .@"utf-8"),
+            .end = lsp.offsets.indexToPosition(
+                zig,
+                zig_call + "pik_elist_append".len,
+                .@"utf-8",
+            ),
         },
     }};
 
-    var arena_state = std.heap.ArenaAllocator.init(testing_allocator);
+    var arena_state = ArenaAllocator.init(testing_allocator);
     defer arena_state.deinit();
 
     const translated = (try translateLocations(
@@ -7686,8 +9084,18 @@ test "request translation context maps reference ranges in other spans" {
     )) orelse return error.UnexpectedCodeMap;
 
     const zy_call = std.mem.indexOf(u8, zy, "pik_elist_append").?;
-    try expectEqual(lsp.offsets.indexToPosition(zy, zy_call, .@"utf-8"), translated[0].range.start);
-    try expectEqual(lsp.offsets.indexToPosition(zy, zy_call + "pik_elist_append".len, .@"utf-8"), translated[0].range.end);
+    try expectEqual(
+        lsp.offsets.indexToPosition(zy, zy_call, .@"utf-8"),
+        translated[0].range.start,
+    );
+    try expectEqual(
+        lsp.offsets.indexToPosition(
+            zy,
+            zy_call + "pik_elist_append".len,
+            .@"utf-8",
+        ),
+        translated[0].range.end,
+    );
 }
 
 test "request translation context maps document highlight ranges" {
@@ -7705,45 +9113,72 @@ test "request translation context maps document highlight ranges" {
 
     var map = try parseCodeMapForTest(zy, zig, "zy.zy");
     defer map.deinit(testing_allocator);
-    const active_position = lsp.offsets.indexToPosition(zy, std.mem.indexOf(u8, zy, "answer").?, .@"utf-8");
+    const active_position = lsp.offsets.indexToPosition(
+        zy,
+        std.mem.indexOf(u8, zy, "answer").?,
+        .@"utf-8",
+    );
     var context = RequestTranslationContext{
         .allocator = testing_allocator,
         .map = &map,
         .document_version = 0,
         .zy_text = zy,
         .zig_text = zig,
-        .active_span_index = map.zySpanIndexForPosition(active_position) orelse return error.UnexpectedCodeMap,
+        .active_span_index = map.zySpanIndexForPosition(active_position) orelse
+            return error.UnexpectedCodeMap,
     };
     defer context.deinit();
 
     const zig_answer = std.mem.indexOf(u8, zig, "answer").?;
     const zig_only = std.mem.indexOf(u8, zig, "zig_only").?;
-    const highlights = [_]types.DocumentHighlight{
+    const highlights = [_]DocumentHighlight{
         .{
             .range = .{
                 .start = lsp.offsets.indexToPosition(zig, zig_answer, .@"utf-8"),
-                .end = lsp.offsets.indexToPosition(zig, zig_answer + "answer".len, .@"utf-8"),
+                .end = lsp.offsets.indexToPosition(
+                    zig,
+                    zig_answer + "answer".len,
+                    .@"utf-8",
+                ),
             },
             .kind = .Read,
         },
         .{
             .range = .{
                 .start = lsp.offsets.indexToPosition(zig, zig_only, .@"utf-8"),
-                .end = lsp.offsets.indexToPosition(zig, zig_only + "zig_only".len, .@"utf-8"),
+                .end = lsp.offsets.indexToPosition(
+                    zig,
+                    zig_only + "zig_only".len,
+                    .@"utf-8",
+                ),
             },
             .kind = .Write,
         },
     };
 
-    var arena_state = std.heap.ArenaAllocator.init(testing_allocator);
+    var arena_state = ArenaAllocator.init(testing_allocator);
     defer arena_state.deinit();
 
-    const translated = (try translateDocumentHighlights(arena_state.allocator(), &highlights, &context)) orelse return error.UnexpectedCodeMap;
+    const translated = (try translateDocumentHighlights(
+        arena_state.allocator(),
+        &highlights,
+        &context,
+    )) orelse return error.UnexpectedCodeMap;
     const zy_answer = std.mem.indexOf(u8, zy, "answer").?;
     try expectEqual(@as(usize, 1), translated.len);
-    try expectEqual(lsp.offsets.indexToPosition(zy, zy_answer, .@"utf-8"), translated[0].range.start);
-    try expectEqual(lsp.offsets.indexToPosition(zy, zy_answer + "answer".len, .@"utf-8"), translated[0].range.end);
-    try expectEqual(types.DocumentHighlight.Kind.Read, translated[0].kind.?);
+    try expectEqual(
+        lsp.offsets.indexToPosition(zy, zy_answer, .@"utf-8"),
+        translated[0].range.start,
+    );
+    try expectEqual(
+        lsp.offsets.indexToPosition(
+            zy,
+            zy_answer + "answer".len,
+            .@"utf-8",
+        ),
+        translated[0].range.end,
+    );
+    try expectEqual(DocumentHighlight.Kind.Read, translated[0].kind.?);
 }
 
 test "request translation context rejects zy positions before active zy range" {
@@ -7755,7 +9190,8 @@ test "request translation context rejects zy positions before active zy range" {
 
     var map = try parseCodeMapForTest(zy, zig, "zy.zy");
     defer map.deinit(testing_allocator);
-    const grammar_index = std.mem.indexOf(u8, zy, "item.") orelse return error.NeedleNotFound;
+    const grammar_index = std.mem.indexOf(u8, zy, "item.") orelse
+        return error.NeedleNotFound;
     const grammar_position = lsp.offsets.indexToPosition(zy, grammar_index, .@"utf-8");
     var context = RequestTranslationContext{
         .allocator = testing_allocator,
@@ -7763,11 +9199,12 @@ test "request translation context rejects zy positions before active zy range" {
         .document_version = 0,
         .zy_text = zy,
         .zig_text = zig,
-        .active_span_index = map.zySpanIndexForPosition(grammar_position) orelse return error.UnexpectedCodeMap,
+        .active_span_index = map.zySpanIndexForPosition(grammar_position) orelse
+            return error.UnexpectedCodeMap,
     };
     defer context.deinit();
 
-    try expectEqual(@as(?types.Position, null), try context.zyPositionToZig(grammar_position));
+    try expectEqual(@as(?Position, null), try context.zyPositionToZig(grammar_position));
 }
 
 test "request span translator handles one leading newline edit" {
@@ -7791,14 +9228,26 @@ test "request span translator handles one leading newline edit" {
     try map.fast_column_mapping.append(testing_allocator, false);
     const translator = try map.spanTranslator(testing_allocator, 0, zy, zig, 0);
 
-    try expectEqual(types.Position{ .line = 0, .character = 6 }, sharedPosition(translator.zyPositionToZig(.{
-        .line = 1,
-        .character = 6,
-    })) orelse return error.UnexpectedCodeMap);
-    try expectEqual(types.Position{ .line = 0, .character = 0 }, sharedPosition(translator.zyPositionToZig(.{
-        .line = 0,
-        .character = 0,
-    })) orelse return error.UnexpectedCodeMap);
+    try expectEqual(
+        Position{
+            .line = 0,
+            .character = 6,
+        },
+        sharedPosition(translator.zyPositionToZig(.{
+            .line = 1,
+            .character = 6,
+        })) orelse return error.UnexpectedCodeMap,
+    );
+    try expectEqual(
+        Position{
+            .line = 0,
+            .character = 0,
+        },
+        sharedPosition(translator.zyPositionToZig(.{
+            .line = 0,
+            .character = 0,
+        })) orelse return error.UnexpectedCodeMap,
+    );
 }
 
 test "translates hover and definition results back to zy ranges" {
@@ -7821,7 +9270,7 @@ test "translates hover and definition results back to zy ranges" {
     );
     defer context.deinit();
 
-    var hover_result = types.Hover{
+    var hover_result = Hover{
         .contents = .{ .markup_content = .{ .kind = .markdown, .value = "answer" } },
         .range = .{
             .start = .{ .line = 1, .character = 6 },
@@ -7829,12 +9278,12 @@ test "translates hover and definition results back to zy ranges" {
         },
     };
     try translateHover(&hover_result, &context);
-    try expectEqual(types.Range{
+    try expectEqual(Range{
         .start = .{ .line = 1, .character = 6 },
         .end = .{ .line = 1, .character = 12 },
     }, hover_result.range.?);
 
-    const definition = types.Definition{ .location = .{
+    const definition = LspDefinition{ .location = .{
         .uri = "file:///zy.zitron.zig",
         .range = .{
             .start = .{ .line = 1, .character = 6 },
@@ -7877,10 +9326,30 @@ test "finds members in default and custom generated token enums" {
         \\};
     ;
 
-    try expectEqual(types.Position{ .line = 5, .character = 4 }, tokenEnumMemberPosition(zig, "TokenKind", "FOO").?);
-    try expectEqual(types.Position{ .line = 7, .character = 4 }, tokenEnumMemberPosition(zig, "TokenKind", "\"{\"").?);
-    try expectEqual(types.Position{ .line = 10, .character = 4 }, tokenEnumMemberPosition(zig, "MySpecialEnumType", "BAR").?);
-    try expectEqual(@as(?types.Position, null), tokenEnumMemberPosition(zig, "TokenKind", "BAR"));
+    try expectEqual(
+        Position{ .line = 5, .character = 4 },
+        tokenEnumMemberPosition(zig, "TokenKind", "FOO").?,
+    );
+    try expectEqual(
+        Position{ .line = 7, .character = 4 },
+        tokenEnumMemberPosition(
+            zig,
+            "TokenKind",
+            "\"{\"",
+        ).?,
+    );
+    try expectEqual(
+        Position{ .line = 10, .character = 4 },
+        tokenEnumMemberPosition(
+            zig,
+            "MySpecialEnumType",
+            "BAR",
+        ).?,
+    );
+    try expectEqual(
+        @as(?Position, null),
+        tokenEnumMemberPosition(zig, "TokenKind", "BAR"),
+    );
 }
 
 test "classifies named enum members from ZLS hover" {
@@ -7891,7 +9360,7 @@ test "classifies named enum members from ZLS hover" {
         \\    @"{",
         \\};
     ;
-    const member_hover = types.Hover{
+    const member_hover = Hover{
         .contents = .{ .markup_content = .{
             .kind = .markdown,
             .value =
@@ -7967,18 +9436,22 @@ test "string terminal references bridge Zitron and Zig spellings" {
     const tree = try parseZitronTreeForTest(zy);
     defer tree.destroy();
 
-    var environ_map = std.process.Environ.Map.init(testing_allocator);
+    var environ_map = Environ.Map.init(testing_allocator);
     defer environ_map.deinit();
     try environ_map.put("PATH", "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin");
 
-    var middleware_arena_state = std.heap.ArenaAllocator.init(testing_allocator);
+    var middleware_arena_state = ArenaAllocator.init(testing_allocator);
     defer middleware_arena_state.deinit();
-    var middleware = try initImpl(std.testing.io, middleware_arena_state.allocator(), &environ_map);
+    var middleware = try initImpl(
+        std.testing.io,
+        middleware_arena_state.allocator(),
+        &environ_map,
+    );
     defer middleware.deinit();
     try middleware.syncDocument(uri, 1, zy, tree.rootNode());
     defer middleware.closeDocument(uri);
 
-    var arena_state = std.heap.ArenaAllocator.init(testing_allocator);
+    var arena_state = ArenaAllocator.init(testing_allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const enum_references = switch (try middleware.terminalEnumReferences(
@@ -7991,8 +9464,13 @@ test "string terminal references bridge Zitron and Zig spellings" {
         .references => |references| references orelse return error.UnexpectedReferences,
         .unavailable, .enum_member_missing => return error.UnexpectedReferences,
     };
-    const code_member_index = std.mem.indexOf(u8, zy, "@\"{\"") orelse return error.NeedleNotFound;
-    const code_member_position = lsp.offsets.indexToPosition(zy, code_member_index, .@"utf-8");
+    const code_member_index = std.mem.indexOf(u8, zy, "@\"{\"") orelse
+        return error.NeedleNotFound;
+    const code_member_position = lsp.offsets.indexToPosition(
+        zy,
+        code_member_index,
+        .@"utf-8",
+    );
     try expectEqual(@as(usize, 1), enum_references.len);
     try expectEqualStrings(uri, enum_references[0].uri);
     try expectEqual(code_member_position, enum_references[0].range.start);
@@ -8033,7 +9511,7 @@ test "translates completion edits back to zy ranges" {
         .character = 0,
     }).?.line);
 
-    var items = [_]types.CompletionItem{.{
+    var items = [_]CompletionItem{.{
         .label = "answer",
         .textEdit = .{ .text_edit = .{
             .range = .{
@@ -8043,9 +9521,11 @@ test "translates completion edits back to zy ranges" {
             .newText = "answer",
         } },
     }};
-    var result: lsp.ResultType("textDocument/completion") = lsp.types.completion.Result{ .completion_items = &items };
+    var result: ResultType(
+        "textDocument/completion",
+    ) = Result{ .completion_items = &items };
 
-    var arena_state = std.heap.ArenaAllocator.init(testing_allocator);
+    var arena_state = ArenaAllocator.init(testing_allocator);
     defer arena_state.deinit();
 
     try translateCompletionResult(arena_state.allocator(), &result, &context);
@@ -8081,7 +9561,7 @@ test "translates inlay hints back to zy positions" {
     );
     defer context.deinit();
 
-    var label_parts = [_]types.InlayHintLabelPart{.{
+    var label_parts = [_]InlayHintLabelPart{.{
         .value = ": i32",
         .location = .{
             .uri = "file:///zig.zig",
@@ -8091,7 +9571,7 @@ test "translates inlay hints back to zy positions" {
             },
         },
     }};
-    const hints = [_]types.InlayHint{.{
+    const hints = [_]InlayHint{.{
         .position = .{ .line = 1, .character = 12 },
         .label = .{ .inlay_hint_label_parts = &label_parts },
         .kind = .Type,
@@ -8103,7 +9583,7 @@ test "translates inlay hints back to zy positions" {
             .newText = ": i32",
         }},
     }};
-    const other_hints = [_]types.InlayHint{
+    const other_hints = [_]InlayHint{
         hints[0],
         .{
             .position = .{ .line = 1, .character = 17 },
@@ -8119,7 +9599,7 @@ test "translates inlay hints back to zy positions" {
         },
     };
 
-    var arena_state = std.heap.ArenaAllocator.init(testing_allocator);
+    var arena_state = ArenaAllocator.init(testing_allocator);
     defer arena_state.deinit();
 
     try expectEqual(map.len(), map.translators.len());
@@ -8180,13 +9660,13 @@ test "translates inlay hints on first block line with zy column skew" {
     };
     defer context.deinit();
 
-    const hints = [_]types.InlayHint{.{
+    const hints = [_]InlayHint{.{
         .position = .{ .line = 0, .character = 12 },
         .label = .{ .string = ": i32" },
         .kind = .Type,
     }};
 
-    var arena_state = std.heap.ArenaAllocator.init(testing_allocator);
+    var arena_state = ArenaAllocator.init(testing_allocator);
     defer arena_state.deinit();
 
     const translated = try translateInlayHints(
@@ -8198,7 +9678,10 @@ test "translates inlay hints on first block line with zy column skew" {
     );
 
     try expectEqual(@as(usize, 1), translated.len);
-    try expectEqual(types.Position{ .line = 0, .character = prefix.len + 12 }, translated[0].position);
+    try expectEqual(
+        Position{ .line = 0, .character = prefix.len + 12 },
+        translated[0].position,
+    );
 }
 
 test "zig position cursor translates zig ranges" {
@@ -8234,14 +9717,14 @@ test "zig position cursor translates zig ranges" {
     defer context.deinit();
 
     var cursor = ZigPositionCursor{ .context = &context, .span_index = null };
-    try expectEqual(types.Range{
+    try expectEqual(Range{
         .start = .{ .line = 0, .character = 13 },
         .end = .{ .line = 0, .character = 19 },
     }, (try cursor.zigRangeToZy(.{
         .start = .{ .line = 0, .character = 6 },
         .end = .{ .line = 0, .character = 12 },
     })) orelse return error.UnexpectedCodeMap);
-    try expectEqual(types.Range{
+    try expectEqual(Range{
         .start = .{ .line = 0, .character = 22 },
         .end = .{ .line = 0, .character = 24 },
     }, (try cursor.zigRangeToZy(.{
@@ -8301,7 +9784,7 @@ test "span translators keep independent diff cursors" {
     defer context.deinit();
 
     var cursor = ZigPositionCursor{ .context = &context, .span_index = null };
-    try expectEqual(types.Range{
+    try expectEqual(Range{
         .start = .{ .line = 0, .character = 4 },
         .end = .{ .line = 0, .character = 7 },
     }, (try cursor.zigRangeToZy(.{
@@ -8311,7 +9794,7 @@ test "span translators keep independent diff cursors" {
     const first_cursor = map.translators.at(0).zig_to_zy_cursor;
     try std.testing.expect(first_cursor.edit_index > 0);
 
-    try expectEqual(types.Range{
+    try expectEqual(Range{
         .start = .{ .line = 1, .character = 4 },
         .end = .{ .line = 1, .character = 7 },
     }, (try cursor.zigRangeToZy(.{
@@ -8349,14 +9832,28 @@ test "semantic dirty range mapping uses full covered span extents" {
     defer testing_allocator.free(ranges);
 
     try expectEqual(@as(usize, 2), ranges.len);
-    try expectEqual(rangeFromByteRange(zig, map.zig_span.items[0].zig_range.start, map.zig_span.items[0].zig_range.end), ranges[0]);
-    try expectEqual(rangeFromByteRange(zig, map.zig_span.items[1].zig_range.start, map.zig_span.items[1].zig_range.end), ranges[1]);
+    try expectEqual(
+        rangeFromByteRange(
+            zig,
+            map.zig_span.items[0].zig_range.start,
+            map.zig_span.items[0].zig_range.end,
+        ),
+        ranges[0],
+    );
+    try expectEqual(
+        rangeFromByteRange(
+            zig,
+            map.zig_span.items[1].zig_range.start,
+            map.zig_span.items[1].zig_range.end,
+        ),
+        ranges[1],
+    );
     try expectEqual(@as(usize, 0), map.translators.freshLen(1));
 }
 
 test "semantic token edits apply to encoded token arrays" {
     const previous = [_]u32{ 0, 0, 5, 1, 0, 0, 6, 3, 2, 0 };
-    const edits = [_]types.SemanticTokensEdit{
+    const edits = [_]SemanticTokensEdit{
         .{
             .start = 5,
             .deleteCount = 5,
@@ -8460,19 +9957,20 @@ test "semantic token range rebuild preserves suffix token" {
     const previous_index = try semanticTokenIndexFromData(testing_allocator, &previous);
     defer testing_allocator.free(previous_index);
 
-    const updated = try rebuildSemanticTokenDataFromRange(testing_allocator, previous_index, .{
-        .previous = .{
+    const updated =
+        try rebuildSemanticTokenDataFromRange(testing_allocator, previous_index, .{
+            .previous = .{
+                .start = .{ .line = 1, .character = 0 },
+                .end = .{ .line = 2, .character = 0 },
+            },
+            .current = .{
+                .start = .{ .line = 1, .character = 0 },
+                .end = .{ .line = 2, .character = 0 },
+            },
+        }, .{
             .start = .{ .line = 1, .character = 0 },
             .end = .{ .line = 2, .character = 0 },
-        },
-        .current = .{
-            .start = .{ .line = 1, .character = 0 },
-            .end = .{ .line = 2, .character = 0 },
-        },
-    }, .{
-        .start = .{ .line = 1, .character = 0 },
-        .end = .{ .line = 2, .character = 0 },
-    }, &current_range);
+        }, &current_range);
     defer testing_allocator.free(updated);
 
     try expectEqualSlices(u32, &.{
@@ -8495,19 +9993,20 @@ test "semantic token range rebuild shifts suffix after line delete" {
     const previous_index = try semanticTokenIndexFromData(testing_allocator, &previous);
     defer testing_allocator.free(previous_index);
 
-    const updated = try rebuildSemanticTokenDataFromRange(testing_allocator, previous_index, .{
-        .previous = .{
-            .start = .{ .line = 1, .character = 0 },
-            .end = .{ .line = 3, .character = 0 },
-        },
-        .current = .{
+    const updated =
+        try rebuildSemanticTokenDataFromRange(testing_allocator, previous_index, .{
+            .previous = .{
+                .start = .{ .line = 1, .character = 0 },
+                .end = .{ .line = 3, .character = 0 },
+            },
+            .current = .{
+                .start = .{ .line = 1, .character = 0 },
+                .end = .{ .line = 2, .character = 0 },
+            },
+        }, .{
             .start = .{ .line = 1, .character = 0 },
             .end = .{ .line = 2, .character = 0 },
-        },
-    }, .{
-        .start = .{ .line = 1, .character = 0 },
-        .end = .{ .line = 2, .character = 0 },
-    }, &current_range);
+        }, &current_range);
     defer testing_allocator.free(updated);
 
     try expectEqualSlices(u32, &.{
@@ -8532,19 +10031,20 @@ test "semantic token range rebuild preserves sparse gaps between returned tokens
     const previous_index = try semanticTokenIndexFromData(testing_allocator, &previous);
     defer testing_allocator.free(previous_index);
 
-    const updated = try rebuildSemanticTokenDataFromRange(testing_allocator, previous_index, .{
-        .previous = .{
+    const updated =
+        try rebuildSemanticTokenDataFromRange(testing_allocator, previous_index, .{
+            .previous = .{
+                .start = .{ .line = 1, .character = 0 },
+                .end = .{ .line = 2, .character = 0 },
+            },
+            .current = .{
+                .start = .{ .line = 1, .character = 0 },
+                .end = .{ .line = 2, .character = 0 },
+            },
+        }, .{
             .start = .{ .line = 1, .character = 0 },
             .end = .{ .line = 2, .character = 0 },
-        },
-        .current = .{
-            .start = .{ .line = 1, .character = 0 },
-            .end = .{ .line = 2, .character = 0 },
-        },
-    }, .{
-        .start = .{ .line = 1, .character = 0 },
-        .end = .{ .line = 2, .character = 0 },
-    }, &current_range);
+        }, &current_range);
     defer testing_allocator.free(updated);
 
     try expectEqualSlices(u32, &.{
@@ -8569,19 +10069,20 @@ test "semantic token range rebuild treats returned token overlap as authoritativ
     const previous_index = try semanticTokenIndexFromData(testing_allocator, &previous);
     defer testing_allocator.free(previous_index);
 
-    const updated = try rebuildSemanticTokenDataFromRange(testing_allocator, previous_index, .{
-        .previous = .{
+    const updated =
+        try rebuildSemanticTokenDataFromRange(testing_allocator, previous_index, .{
+            .previous = .{
+                .start = .{ .line = 1, .character = 0 },
+                .end = .{ .line = 2, .character = 0 },
+            },
+            .current = .{
+                .start = .{ .line = 1, .character = 0 },
+                .end = .{ .line = 2, .character = 0 },
+            },
+        }, .{
             .start = .{ .line = 1, .character = 0 },
             .end = .{ .line = 2, .character = 0 },
-        },
-        .current = .{
-            .start = .{ .line = 1, .character = 0 },
-            .end = .{ .line = 2, .character = 0 },
-        },
-    }, .{
-        .start = .{ .line = 1, .character = 0 },
-        .end = .{ .line = 2, .character = 0 },
-    }, &current_range);
+        }, &current_range);
     defer testing_allocator.free(updated);
 
     try expectEqualSlices(u32, &.{
@@ -8604,19 +10105,20 @@ test "semantic token range rebuild preserves adjacent sparse omissions" {
     const previous_index = try semanticTokenIndexFromData(testing_allocator, &previous);
     defer testing_allocator.free(previous_index);
 
-    const updated = try rebuildSemanticTokenDataFromRange(testing_allocator, previous_index, .{
-        .previous = .{
+    const updated =
+        try rebuildSemanticTokenDataFromRange(testing_allocator, previous_index, .{
+            .previous = .{
+                .start = .{ .line = 2, .character = 0 },
+                .end = .{ .line = 3, .character = 0 },
+            },
+            .current = .{
+                .start = .{ .line = 2, .character = 0 },
+                .end = .{ .line = 3, .character = 0 },
+            },
+        }, .{
             .start = .{ .line = 2, .character = 0 },
             .end = .{ .line = 3, .character = 0 },
-        },
-        .current = .{
-            .start = .{ .line = 2, .character = 0 },
-            .end = .{ .line = 3, .character = 0 },
-        },
-    }, .{
-        .start = .{ .line = 2, .character = 0 },
-        .end = .{ .line = 3, .character = 0 },
-    }, &current_range);
+        }, &current_range);
     defer testing_allocator.free(updated);
 
     try expectEqualSlices(u32, &.{
@@ -8637,19 +10139,20 @@ test "semantic token range rebuild deletes stale tokens omitted by refreshed ran
     const previous_index = try semanticTokenIndexFromData(testing_allocator, &previous);
     defer testing_allocator.free(previous_index);
 
-    const updated = try rebuildSemanticTokenDataFromRange(testing_allocator, previous_index, .{
-        .previous = .{
-            .start = .{ .line = 2, .character = 0 },
-            .end = .{ .line = 2, .character = 0 },
-        },
-        .current = .{
-            .start = .{ .line = 2, .character = 0 },
-            .end = .{ .line = 2, .character = 0 },
-        },
-    }, .{
-        .start = .{ .line = 1, .character = 0 },
-        .end = .{ .line = 3, .character = 0 },
-    }, &current_range);
+    const updated =
+        try rebuildSemanticTokenDataFromRange(testing_allocator, previous_index, .{
+            .previous = .{
+                .start = .{ .line = 2, .character = 0 },
+                .end = .{ .line = 2, .character = 0 },
+            },
+            .current = .{
+                .start = .{ .line = 2, .character = 0 },
+                .end = .{ .line = 2, .character = 0 },
+            },
+        }, .{
+            .start = .{ .line = 1, .character = 0 },
+            .end = .{ .line = 3, .character = 0 },
+        }, &current_range);
     defer testing_allocator.free(updated);
 
     try expectEqualSlices(u32, &.{
@@ -8667,19 +10170,20 @@ test "semantic token range rebuild shifts same-line suffix columns" {
     const previous_index = try semanticTokenIndexFromData(testing_allocator, &previous);
     defer testing_allocator.free(previous_index);
 
-    const updated = try rebuildSemanticTokenDataFromRange(testing_allocator, previous_index, .{
-        .previous = .{
-            .start = .{ .line = 0, .character = 5 },
-            .end = .{ .line = 0, .character = 5 },
-        },
-        .current = .{
+    const updated =
+        try rebuildSemanticTokenDataFromRange(testing_allocator, previous_index, .{
+            .previous = .{
+                .start = .{ .line = 0, .character = 5 },
+                .end = .{ .line = 0, .character = 5 },
+            },
+            .current = .{
+                .start = .{ .line = 0, .character = 5 },
+                .end = .{ .line = 0, .character = 8 },
+            },
+        }, .{
             .start = .{ .line = 0, .character = 5 },
             .end = .{ .line = 0, .character = 8 },
-        },
-    }, .{
-        .start = .{ .line = 0, .character = 5 },
-        .end = .{ .line = 0, .character = 8 },
-    }, &current_range);
+        }, &current_range);
     defer testing_allocator.free(updated);
 
     try expectEqualSlices(u32, &.{
@@ -8699,19 +10203,20 @@ test "semantic token range rebuild invalidates insertion inside token" {
     const previous_index = try semanticTokenIndexFromData(testing_allocator, &previous);
     defer testing_allocator.free(previous_index);
 
-    const updated = try rebuildSemanticTokenDataFromRange(testing_allocator, previous_index, .{
-        .previous = .{
-            .start = .{ .line = 0, .character = 2 },
-            .end = .{ .line = 0, .character = 2 },
-        },
-        .current = .{
-            .start = .{ .line = 0, .character = 2 },
-            .end = .{ .line = 0, .character = 3 },
-        },
-    }, .{
-        .start = .{ .line = 0, .character = 0 },
-        .end = .{ .line = 0, .character = 8 },
-    }, &current_range);
+    const updated =
+        try rebuildSemanticTokenDataFromRange(testing_allocator, previous_index, .{
+            .previous = .{
+                .start = .{ .line = 0, .character = 2 },
+                .end = .{ .line = 0, .character = 2 },
+            },
+            .current = .{
+                .start = .{ .line = 0, .character = 2 },
+                .end = .{ .line = 0, .character = 3 },
+            },
+        }, .{
+            .start = .{ .line = 0, .character = 0 },
+            .end = .{ .line = 0, .character = 8 },
+        }, &current_range);
     defer testing_allocator.free(updated);
 
     try expectEqualSlices(u32, &.{
@@ -8720,8 +10225,8 @@ test "semantic token range rebuild invalidates insertion inside token" {
     }, updated);
 }
 
-fn semanticFilterLineTextForTest(allocator: std.mem.Allocator, line_count: usize) ![]u8 {
-    var text: std.ArrayList(u8) = .empty;
+fn semanticFilterLineTextForTest(allocator: Allocator, line_count: usize) ![]u8 {
+    var text: ArrayList(u8) = .empty;
     errdefer text.deinit(allocator);
     for (0..line_count) |_| {
         try text.appendSlice(allocator, "token_line\n");
@@ -8729,7 +10234,11 @@ fn semanticFilterLineTextForTest(allocator: std.mem.Allocator, line_count: usize
     return try text.toOwnedSlice(allocator);
 }
 
-fn identitySemanticFilterMapForTest(allocator: std.mem.Allocator, text: []const u8, line_count: usize) !CodeMap {
+fn identitySemanticFilterMapForTest(
+    allocator: Allocator,
+    text: []const u8,
+    line_count: usize,
+) !CodeMap {
     var map: CodeMap = .empty;
     errdefer map.deinit(allocator);
 
@@ -8751,7 +10260,7 @@ fn identitySemanticFilterMapForTest(allocator: std.mem.Allocator, text: []const 
     return map;
 }
 
-fn semanticFilterTokenDataForTest(allocator: std.mem.Allocator, line_count: usize) ![]u32 {
+fn semanticFilterTokenDataForTest(allocator: Allocator, line_count: usize) ![]u32 {
     const tokens = try allocator.alloc(AbsoluteSemanticToken, line_count);
     defer allocator.free(tokens);
     for (tokens, 0..) |*token, index| {
@@ -8795,14 +10304,20 @@ test "filtered semantic token translation keeps early source range" {
     defer context.deinit();
     const data = try semanticFilterTokenDataForTest(testing_allocator, line_count);
     defer testing_allocator.free(data);
-    var arena_state = std.heap.ArenaAllocator.init(testing_allocator);
+    var arena_state = ArenaAllocator.init(testing_allocator);
     defer arena_state.deinit();
 
-    const replacement_range: types.Range = .{
+    const replacement_range: Range = .{
         .start = .{ .line = 2, .character = 0 },
         .end = .{ .line = 3, .character = 0 },
     };
-    const filtered = try translateSemanticTokenRangeDataFiltered(arena_state.allocator(), data, &context, replacement_range, replacement_range);
+    const filtered = try translateSemanticTokenRangeDataFiltered(
+        arena_state.allocator(),
+        data,
+        &context,
+        replacement_range,
+        replacement_range,
+    );
 
     try expectEqual(@as(usize, 4), filtered.scanned_count);
     try expectEqual(@as(usize, 1), filtered.translated_count);
@@ -8826,14 +10341,20 @@ test "filtered semantic token translation keeps source range near end" {
     defer context.deinit();
     const data = try semanticFilterTokenDataForTest(testing_allocator, line_count);
     defer testing_allocator.free(data);
-    var arena_state = std.heap.ArenaAllocator.init(testing_allocator);
+    var arena_state = ArenaAllocator.init(testing_allocator);
     defer arena_state.deinit();
 
-    const replacement_range: types.Range = .{
+    const replacement_range: Range = .{
         .start = .{ .line = 126, .character = 0 },
         .end = .{ .line = 127, .character = 0 },
     };
-    const filtered = try translateSemanticTokenRangeDataFiltered(arena_state.allocator(), data, &context, replacement_range, replacement_range);
+    const filtered = try translateSemanticTokenRangeDataFiltered(
+        arena_state.allocator(),
+        data,
+        &context,
+        replacement_range,
+        replacement_range,
+    );
 
     try expectEqual(@as(usize, line_count), filtered.scanned_count);
     try expectEqual(@as(usize, 1), filtered.translated_count);
@@ -8857,14 +10378,20 @@ test "filtered semantic token translation keeps contiguous source replacement ra
     defer context.deinit();
     const data = try semanticFilterTokenDataForTest(testing_allocator, line_count);
     defer testing_allocator.free(data);
-    var arena_state = std.heap.ArenaAllocator.init(testing_allocator);
+    var arena_state = ArenaAllocator.init(testing_allocator);
     defer arena_state.deinit();
 
-    const replacement_range: types.Range = .{
+    const replacement_range: Range = .{
         .start = .{ .line = 2, .character = 0 },
         .end = .{ .line = 8, .character = 0 },
     };
-    const filtered = try translateSemanticTokenRangeDataFiltered(arena_state.allocator(), data, &context, replacement_range, replacement_range);
+    const filtered = try translateSemanticTokenRangeDataFiltered(
+        arena_state.allocator(),
+        data,
+        &context,
+        replacement_range,
+        replacement_range,
+    );
 
     try expectEqual(@as(usize, 9), filtered.scanned_count);
     try expectEqual(@as(usize, 6), filtered.translated_count);
@@ -8900,7 +10427,11 @@ test "semantic token range translator sorts translated range tokens by zy positi
         1, 6, 6, 8, 0,
         2, 6, 5, 8, 0,
     };
-    const translated = try translateSemanticTokenRangeData(testing_allocator, &zig_tokens, &context);
+    const translated = try translateSemanticTokenRangeData(
+        testing_allocator,
+        &zig_tokens,
+        &context,
+    );
     defer testing_allocator.free(translated);
 
     try expectEqualSlices(u32, &.{
@@ -8923,7 +10454,11 @@ test "semantic dirty range comes from snapshot diff for line move" {
         \\
     ;
 
-    const dirty = (try semanticDirtyRangeFromDiff(testing_allocator, previous, current)) orelse return error.UnexpectedResponse;
+    const dirty = (try semanticDirtyRangeFromDiff(
+        testing_allocator,
+        previous,
+        current,
+    )) orelse return error.UnexpectedResponse;
     try expectEqual(@as(u32, 1), dirty.previous.start.line);
     try expectEqual(@as(u32, 0), dirty.previous.start.character);
     try expectEqual(@as(u32, 3), dirty.previous.end.line);
@@ -8951,7 +10486,7 @@ test "captured ZLS workspace refresh requests are published" {
     var recorder: Recorder = .{};
     var middleware: Middleware = .{
         .allocator = testing_allocator,
-        .io = std.Options.debug_io,
+        .io = Options.debug_io,
         .diagnostics_context = null,
         .diagnostics_publisher = null,
         .refresh_context = &recorder,
@@ -8995,7 +10530,7 @@ test "semantic token requests serve fresh current collection without zls" {
 
     var middleware: Middleware = .{
         .allocator = testing_allocator,
-        .io = std.Options.debug_io,
+        .io = Options.debug_io,
         .diagnostics_context = null,
         .diagnostics_publisher = null,
         .documents_mutex = .init,
@@ -9008,7 +10543,17 @@ test "semantic token requests serve fresh current collection without zls" {
     defer middleware.documents.deinit(testing_allocator);
     const key = try testing_allocator.dupe(u8, uri);
     errdefer testing_allocator.free(key);
-    try middleware.documents.put(testing_allocator, key, try makeTestDocumentState(testing_allocator, uri, 3, zy, zig));
+    try middleware.documents.put(
+        testing_allocator,
+        key,
+        try makeTestDocumentState(
+            testing_allocator,
+            uri,
+            3,
+            zy,
+            zig,
+        ),
+    );
     defer {
         const removed = middleware.documents.fetchRemove(uri).?;
         testing_allocator.free(removed.key);
@@ -9018,7 +10563,7 @@ test "semantic token requests serve fresh current collection without zls" {
     const state = middleware.documents.getPtr(uri).?;
     try setTestSemanticTokensCurrent(state, testing_allocator, 3, zy, zig, &current_data);
 
-    var arena_state = std.heap.ArenaAllocator.init(testing_allocator);
+    var arena_state = ArenaAllocator.init(testing_allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -9093,7 +10638,7 @@ test "stale semantic token current updates without zls when zig is unchanged" {
 
     var middleware: Middleware = .{
         .allocator = testing_allocator,
-        .io = std.Options.debug_io,
+        .io = Options.debug_io,
         .diagnostics_context = null,
         .diagnostics_publisher = null,
         .documents_mutex = .init,
@@ -9106,7 +10651,17 @@ test "stale semantic token current updates without zls when zig is unchanged" {
     defer middleware.documents.deinit(testing_allocator);
     const key = try testing_allocator.dupe(u8, uri);
     errdefer testing_allocator.free(key);
-    try middleware.documents.put(testing_allocator, key, try makeTestDocumentState(testing_allocator, uri, 2, current_zy, zig));
+    try middleware.documents.put(
+        testing_allocator,
+        key,
+        try makeTestDocumentState(
+            testing_allocator,
+            uri,
+            2,
+            current_zy,
+            zig,
+        ),
+    );
     defer {
         const removed = middleware.documents.fetchRemove(uri).?;
         testing_allocator.free(removed.key);
@@ -9114,13 +10669,21 @@ test "stale semantic token current updates without zls when zig is unchanged" {
         state.deinit(testing_allocator);
     }
     const state = middleware.documents.getPtr(uri).?;
-    try setTestSemanticTokensCurrent(state, testing_allocator, 1, previous_zy, zig, &previous_data);
+    try setTestSemanticTokensCurrent(
+        state,
+        testing_allocator,
+        1,
+        previous_zy,
+        zig,
+        &previous_data,
+    );
 
-    var arena_state = std.heap.ArenaAllocator.init(testing_allocator);
+    var arena_state = ArenaAllocator.init(testing_allocator);
     defer arena_state.deinit();
-    const current = (try middleware.ensureSemanticTokensCurrent(arena_state.allocator(), uri, .{
-        .textDocument = .{ .uri = uri },
-    })) orelse return error.UnexpectedResponse;
+    const current =
+        (try middleware.ensureSemanticTokensCurrent(arena_state.allocator(), uri, .{
+            .textDocument = .{ .uri = uri },
+        })) orelse return error.UnexpectedResponse;
 
     try expectEqual(@as(i32, 2), current.version);
     try expectEqualStrings(current_zy, current.zy_text);
@@ -9148,7 +10711,7 @@ test "stale document dirty range does not under-cover semantic current update" {
 
     var middleware: Middleware = .{
         .allocator = testing_allocator,
-        .io = std.Options.debug_io,
+        .io = Options.debug_io,
         .diagnostics_context = null,
         .diagnostics_publisher = null,
         .documents_mutex = .init,
@@ -9161,7 +10724,17 @@ test "stale document dirty range does not under-cover semantic current update" {
     defer middleware.documents.deinit(testing_allocator);
     const key = try testing_allocator.dupe(u8, uri);
     errdefer testing_allocator.free(key);
-    try middleware.documents.put(testing_allocator, key, try makeTestDocumentState(testing_allocator, uri, 4, current_zy, zig));
+    try middleware.documents.put(
+        testing_allocator,
+        key,
+        try makeTestDocumentState(
+            testing_allocator,
+            uri,
+            4,
+            current_zy,
+            zig,
+        ),
+    );
     defer {
         const removed = middleware.documents.fetchRemove(uri).?;
         testing_allocator.free(removed.key);
@@ -9169,13 +10742,21 @@ test "stale document dirty range does not under-cover semantic current update" {
         state.deinit(testing_allocator);
     }
     const state = middleware.documents.getPtr(uri).?;
-    try setTestSemanticTokensCurrent(state, testing_allocator, 1, previous_zy, zig, &previous_data);
+    try setTestSemanticTokensCurrent(
+        state,
+        testing_allocator,
+        1,
+        previous_zy,
+        zig,
+        &previous_data,
+    );
 
-    var arena_state = std.heap.ArenaAllocator.init(testing_allocator);
+    var arena_state = ArenaAllocator.init(testing_allocator);
     defer arena_state.deinit();
-    const current = (try middleware.ensureSemanticTokensCurrent(arena_state.allocator(), uri, .{
-        .textDocument = .{ .uri = uri },
-    })) orelse return error.UnexpectedResponse;
+    const current =
+        (try middleware.ensureSemanticTokensCurrent(arena_state.allocator(), uri, .{
+            .textDocument = .{ .uri = uri },
+        })) orelse return error.UnexpectedResponse;
 
     try expectEqual(@as(i32, 4), current.version);
     try expectEqualStrings(current_zy, current.zy_text);
@@ -9213,7 +10794,7 @@ test "translates semantic tokens and drops zig-only spans" {
         2, 6, 14, 8,  0,
     };
 
-    var arena_state = std.heap.ArenaAllocator.init(testing_allocator);
+    var arena_state = ArenaAllocator.init(testing_allocator);
     defer arena_state.deinit();
 
     const translated = try translateSemanticTokenData(
@@ -9267,7 +10848,7 @@ test "semantic token inline action spans use column-aware slow path" {
             .end = .{ .line = 0, .character = zy_len },
         },
     )) orelse return error.UnexpectedCodeMap;
-    try expectEqual(types.Range{
+    try expectEqual(Range{
         .start = .{ .line = 0, .character = 0 },
         .end = .{ .line = 0, .character = zig_len },
     }, mapped_range);
@@ -9283,7 +10864,7 @@ test "semantic token inline action spans use column-aware slow path" {
 
     var zig_tokens = [_]u32{ 0, 6, 6, 8, 0 };
 
-    var arena_state = std.heap.ArenaAllocator.init(testing_allocator);
+    var arena_state = ArenaAllocator.init(testing_allocator);
     defer arena_state.deinit();
 
     const translated = try translateSemanticTokenData(
@@ -9296,11 +10877,23 @@ test "semantic token inline action spans use column-aware slow path" {
     try expectEqual(@as(usize, 1), map.translators.freshLen(0));
 }
 
-test "semantic token slow path drops partial source-token matches and reencodes following tokens" {
+test "semantic slow path drops partial matches and reencodes later tokens" {
     const zy = "A = pik_position_between(X, P1, P2);\n";
     const zig = "A = pik_position_between(X, stack[1], P2);\n";
-    const function_zy_column: u32 = @intCast(std.mem.indexOf(u8, zy, "pik_position_between").?);
-    const function_zig_column: u32 = @intCast(std.mem.indexOf(u8, zig, "pik_position_between").?);
+    const function_zy_column: u32 = @intCast(
+        std.mem.indexOf(
+            u8,
+            zy,
+            "pik_position_between",
+        ).?,
+    );
+    const function_zig_column: u32 = @intCast(
+        std.mem.indexOf(
+            u8,
+            zig,
+            "pik_position_between",
+        ).?,
+    );
     const one_zig_column: u32 = @intCast(std.mem.indexOf(u8, zig, "[1]").? + 1);
     const p2_zy_column: u32 = @intCast(std.mem.indexOf(u8, zy, "P2").?);
     const p2_zig_column: u32 = @intCast(std.mem.indexOf(u8, zig, "P2").?);
@@ -9344,7 +10937,7 @@ test "semantic token slow path drops partial source-token matches and reencodes 
         0, p2_zig_column - one_zig_column,       2,  8,  0,
     };
 
-    var arena_state = std.heap.ArenaAllocator.init(testing_allocator);
+    var arena_state = ArenaAllocator.init(testing_allocator);
     defer arena_state.deinit();
 
     const translated = try translateSemanticTokenData(
@@ -9419,7 +11012,7 @@ test "translates semantic tokens in zy span order" {
         1, 6, 5, 8, 0,
     };
 
-    var arena_state = std.heap.ArenaAllocator.init(testing_allocator);
+    var arena_state = ArenaAllocator.init(testing_allocator);
     defer arena_state.deinit();
 
     const translated = try translateSemanticTokenData(
@@ -9462,7 +11055,7 @@ test "translates inlay hints with one cached diff per touched block" {
     };
     defer context.deinit();
 
-    const hints = [_]types.InlayHint{
+    const hints = [_]InlayHint{
         .{
             .position = .{ .line = 1, .character = 12 },
             .label = .{ .string = ": i32" },
@@ -9475,7 +11068,7 @@ test "translates inlay hints with one cached diff per touched block" {
         },
     };
 
-    var arena_state = std.heap.ArenaAllocator.init(testing_allocator);
+    var arena_state = ArenaAllocator.init(testing_allocator);
     defer arena_state.deinit();
 
     try expectEqual(map.len(), map.translators.len());
@@ -9551,12 +11144,26 @@ test "span translator refreshes owned text and diff when stale zig slice changes
     const refreshed = try map.spanTranslator(testing_allocator, 2, zy, updated_zig, 0);
     try std.testing.expect(first == refreshed);
     try expectEqual(@as(i32, 2), refreshed.document_version);
-    try expectEqualStrings(updated_zig[map.zig_span.items[0].zig_range.start..map.zig_span.items[0].zig_range.end], refreshed.zig_text);
+    const refreshed_range = map.zig_span.items[0].zig_range;
+    try expectEqualStrings(
+        updated_zig[refreshed_range.start..refreshed_range.end],
+        refreshed.zig_text,
+    );
     try std.testing.expect(!std.mem.eql(u8, first_zig_text, refreshed.zig_text));
-    const zig_answer = lsp.offsets.indexToPosition(updated_zig, std.mem.indexOf(u8, updated_zig, "yygotominor").?, .@"utf-8");
+    const zig_answer = lsp.offsets.indexToPosition(
+        updated_zig,
+        std.mem.indexOf(
+            u8,
+            updated_zig,
+            "yygotominor",
+        ).?,
+        .@"utf-8",
+    );
     try expectEqual(
         lsp.offsets.indexToPosition(zy, std.mem.indexOf(u8, zy, "A =").?, .@"utf-8"),
-        sharedPosition(refreshed.zigPositionToZy(zig_answer)) orelse return error.UnexpectedCodeMap,
+        sharedPosition(
+            refreshed.zigPositionToZy(zig_answer),
+        ) orelse return error.UnexpectedCodeMap,
     );
 }
 
@@ -9623,7 +11230,13 @@ test "code map preserves span translators and refreshes them across regeneration
     try expectEqual(updated_map.len(), updated_map.translators.len());
     try expectEqual(@as(usize, 0), updated_map.translators.freshLen(1));
 
-    const updated = try updated_map.spanTranslator(testing_allocator, 1, zy, updated_zig, 0);
+    const updated = try updated_map.spanTranslator(
+        testing_allocator,
+        1,
+        zy,
+        updated_zig,
+        0,
+    );
     try std.testing.expect(first == updated);
     try expectEqual(updated_map.len(), updated_map.translators.len());
     try expectEqual(@as(usize, 1), updated_map.translators.freshLen(1));
@@ -9649,7 +11262,7 @@ test "translates workspace edit changes back to zy ranges" {
     );
     defer context.deinit();
 
-    const zig_edits = [_]types.TextEdit{
+    const zig_edits = [_]TextEdit{
         .{
             .range = .{
                 .start = .{ .line = 1, .character = 6 },
@@ -9665,7 +11278,7 @@ test "translates workspace edit changes back to zy ranges" {
             .newText = "dropped",
         },
     };
-    const other_edits = [_]types.TextEdit{.{
+    const other_edits = [_]TextEdit{.{
         .range = .{
             .start = .{ .line = 0, .character = 0 },
             .end = .{ .line = 0, .character = 5 },
@@ -9673,12 +11286,12 @@ test "translates workspace edit changes back to zy ranges" {
         .newText = "other",
     }};
 
-    var changes = std.json.ArrayHashMap([]const types.TextEdit){};
+    var changes = ArrayHashMap([]const TextEdit){};
     defer changes.deinit(testing_allocator);
     try changes.map.put(testing_allocator, "file:///zy.zitron.zig", &zig_edits);
     try changes.map.put(testing_allocator, "file:///other.zig", &other_edits);
 
-    var arena_state = std.heap.ArenaAllocator.init(testing_allocator);
+    var arena_state = ArenaAllocator.init(testing_allocator);
     defer arena_state.deinit();
 
     const translated = (try translateWorkspaceEdit(
@@ -9689,16 +11302,19 @@ test "translates workspace edit changes back to zy ranges" {
         "file:///zy.zy",
     )) orelse return error.UnexpectedWorkspaceEdit;
 
-    const translated_changes = translated.changes orelse return error.UnexpectedWorkspaceEdit;
-    const zy_edits = translated_changes.map.get("file:///zy.zy") orelse return error.UnexpectedWorkspaceEdit;
+    const translated_changes = translated.changes orelse
+        return error.UnexpectedWorkspaceEdit;
+    const zy_edits = translated_changes.map.get("file:///zy.zy") orelse
+        return error.UnexpectedWorkspaceEdit;
     try expectEqual(@as(usize, 1), zy_edits.len);
-    try expectEqual(types.Range{
+    try expectEqual(Range{
         .start = .{ .line = 1, .character = 6 },
         .end = .{ .line = 1, .character = 12 },
     }, zy_edits[0].range);
     try expectEqualStrings("solution", zy_edits[0].newText);
 
-    const preserved_edits = translated_changes.map.get("file:///other.zig") orelse return error.UnexpectedWorkspaceEdit;
+    const preserved_edits = translated_changes.map.get("file:///other.zig") orelse
+        return error.UnexpectedWorkspaceEdit;
     try expectEqual(@as(usize, 1), preserved_edits.len);
     try expectEqualStrings("other", preserved_edits[0].newText);
 }
@@ -9749,7 +11365,7 @@ test "translates document symbols and drops zig yy symbols" {
     };
     defer context.deinit();
 
-    const children = [_]types.DocumentSymbol{
+    const children = [_]DocumentSymbol{
         .{
             .name = "lit",
             .kind = .Function,
@@ -9775,7 +11391,7 @@ test "translates document symbols and drops zig yy symbols" {
             },
         },
     };
-    const symbols = [_]types.DocumentSymbol{
+    const symbols = [_]DocumentSymbol{
         .{
             .name = "Token",
             .kind = .Constant,
@@ -9841,7 +11457,7 @@ test "translates document symbols and drops zig yy symbols" {
         },
     };
 
-    var arena_state = std.heap.ArenaAllocator.init(testing_allocator);
+    var arena_state = ArenaAllocator.init(testing_allocator);
     defer arena_state.deinit();
 
     const translated = (try translateDocumentSymbols(
@@ -9854,7 +11470,8 @@ test "translates document symbols and drops zig yy symbols" {
     try expectEqual(@as(u32, 4), translated[0].range.start.line);
     try expectEqual(@as(u32, 10), translated[0].selectionRange.start.character);
 
-    const translated_children = translated[0].children orelse return error.UnexpectedDocumentSymbols;
+    const translated_children = translated[0].children orelse
+        return error.UnexpectedDocumentSymbols;
     try expectEqual(@as(usize, 1), translated_children.len);
     try expectEqualStrings("lit", translated_children[0].name);
     try expectEqual(@as(u32, 5), translated_children[0].range.start.line);
@@ -9874,15 +11491,95 @@ const zitron_grammar = @import("tree_sitter_zitron");
 const Differ = dmp.Differ;
 const Diff = dmp.Diff;
 const Edit = dmp.Edit;
-const JsonParseError = std.json.ParseFromValueError || error{
+const JsonParseError = ParseFromValueError || error{
     BufferUnderrun,
     SyntaxError,
     UnexpectedEndOfInput,
     ValueTooLong,
 };
-const OOM = std.mem.Allocator.Error || error{TooManySegments};
+const OOM = Allocator.Error || error{TooManySegments};
 const expectEqual = std.testing.expectEqual;
 const expectEqualSlices = std.testing.expectEqualSlices;
 const expectEqualStrings = std.testing.expectEqualStrings;
 const testing_allocator = std.testing.allocator;
 const log = std.log.scoped(.zig_middleware);
+
+const Diagnostic = types.Diagnostic;
+const SpawnError = std.process.SpawnError;
+const Child = std.process.Child;
+const RunError = std.process.RunError;
+const Transport = lsp.Transport;
+const PositionEncodingKind = types.PositionEncodingKind;
+const MarkupKind = types.MarkupKind;
+const DiagnosticTag = types.DiagnosticTag;
+const TokenFormat = types.TokenFormat;
+const ParseFromValueError = std.json.ParseFromValueError;
+const Allocator = std.mem.Allocator;
+const ResultType = lsp.ResultType;
+const Range = types.Range;
+const StringHashMapUnmanaged = std.StringHashMapUnmanaged;
+const Deque = std.Deque;
+const Node = ts.Node;
+const DidChangeWatchedFilesParams = types.DidChangeWatchedFilesParams;
+const ArrayList = std.ArrayList;
+const HoverParams = types.HoverParams;
+const Hover = types.Hover;
+const DeclarationParams = types.DeclarationParams;
+const DefinitionParams = types.DefinitionParams;
+const TypeDefinitionParams = types.TypeDefinitionParams;
+const TextDocumentIdentifier = types.TextDocumentIdentifier;
+const Position = types.Position;
+const ProgressToken = types.ProgressToken;
+const ParamsType = lsp.ParamsType;
+const ReferenceParams = types.ReferenceParams;
+const DocumentHighlightParams = types.DocumentHighlightParams;
+const CompletionParams = types.CompletionParams;
+const SignatureHelpParams = types.SignatureHelpParams;
+const InlayHintParams = types.InlayHintParams;
+const DocumentSymbol = types.DocumentSymbol;
+const SemanticTokensParams = types.SemanticTokensParams;
+const SemanticTokensDeltaParams = types.SemanticTokensDeltaParams;
+const SemanticTokensRangeParams = types.SemanticTokensRangeParams;
+const RenameParams = types.RenameParams;
+const TsRange = ts.Range;
+const Encoding = lsp.offsets.Encoding;
+const TextEdit = types.TextEdit;
+const AutoHashMapUnmanaged = std.AutoHashMapUnmanaged;
+const Value = std.json.Value;
+const PublishDiagnosticsParams = types.PublishDiagnosticsParams;
+const JsonRPCMessage = lsp.JsonRPCMessage;
+const ArrayListUnmanaged = std.ArrayListUnmanaged;
+const Environ = std.process.Environ;
+const Order = std.math.Order;
+const WorkspaceEdit = types.WorkspaceEdit;
+const Point = ts.Point;
+const Definition = lsp.types.Definition;
+const DefinitionLink = types.DefinitionLink;
+const LspDefinition = types.Definition;
+const Location = types.Location;
+const DocumentHighlight = types.DocumentHighlight;
+const InlayHint = types.InlayHint;
+const SemanticTokensEdit = types.SemanticTokensEdit;
+const InlayHintLabelPart = types.InlayHintLabelPart;
+const LspDocumentSymbol = lsp.types.DocumentSymbol;
+const ArrayHashMap = std.json.ArrayHashMap;
+const CompletionItem = types.CompletionItem;
+const ClientCapabilities = lsp.types.ClientCapabilities;
+const TextDocumentEdit = types.TextDocumentEdit;
+const InitializeParams = types.InitializeParams;
+const ServerCapabilities = types.ServerCapabilities;
+const SemanticTokensLegend = types.SemanticTokensLegend;
+const Tree = ts.Tree;
+const Parser = ts.Parser;
+const Language = ts.Language;
+const ArenaAllocator = std.heap.ArenaAllocator;
+const Options = std.Options;
+const Result = lsp.types.completion.Result;
+
+const zitron_stderr_diagnostics_become_line_start_lsp_diagnostics_text_1 =
+    \\src/edn/edn.zy:349: Rule RHS alias "Mcdr" does not match rule impl's "P".
+    \\src/edn/edn.zy:349: There is no prior rule upon which to attach the code fragment which begins on this line
+    \\not a diagnostic
+    \\src/edn/edn.zy:172: Alias P for "pair(P)" is never used.
+    \\
+;

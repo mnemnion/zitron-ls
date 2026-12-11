@@ -3,9 +3,10 @@
 source: []u8,
 version: i32,
 parsed: ParseSummary,
-tree: *ts.Tree,
-parser: *ts.Parser,
-// Optimistically retained across edits; refreshed when generated Zig no longer contains it.
+tree: *Tree,
+parser: *Parser,
+// Optimistically retained across edits; refreshed when generated Zig no longer contains
+// it.
 token_enum_name: ?[]u8,
 
 const Document = @This();
@@ -32,8 +33,8 @@ pub const SemanticSymbol = struct {
     kind: SemanticKind,
     capture_name: []const u8,
     symbol_name: []const u8,
-    name_node: ts.Node,
-    semantic_node: ts.Node,
+    name_node: Node,
+    semantic_node: Node,
     enclosing_kind: []const u8,
 };
 
@@ -50,7 +51,7 @@ pub const RenameKind = enum {
 pub const RenameSymbol = struct {
     kind: RenameKind,
     symbol_name: []const u8,
-    name_node: ts.Node,
+    name_node: Node,
 };
 
 /// Result of resolving a symbol lookup at a document position.
@@ -64,11 +65,11 @@ pub const Resolution = union(enum) {
 pub const TypeDefinitionResolution = union(enum) {
     no_match,
     unsupported_zig_code,
-    target: ts.Node,
+    target: Node,
 };
 
 /// Errors that can occur while parsing or updating a document.
-pub const Error = OOM || ts.Query.Error || error{
+pub const Error = OOM || Query.Error || error{
     IncompatibleLanguage,
     InvalidParams,
     ParseFailed,
@@ -76,8 +77,8 @@ pub const Error = OOM || ts.Query.Error || error{
 };
 
 /// Creates a live document from source text and parses it immediately.
-pub fn init(allocator: std.mem.Allocator, version: i32, text: []const u8) Error!Document {
-    const parser = ts.Parser.create();
+pub fn init(allocator: Allocator, version: i32, text: []const u8) Error!Document {
+    const parser = Parser.create();
     errdefer parser.destroy();
 
     try parser.setLanguage(zitronLanguage());
@@ -99,7 +100,7 @@ pub fn init(allocator: std.mem.Allocator, version: i32, text: []const u8) Error!
 }
 
 /// Releases the source buffer and parse tree owned by the document.
-pub fn deinit(document: *Document, allocator: std.mem.Allocator) void {
+pub fn deinit(document: *Document, allocator: Allocator) void {
     allocator.free(document.source);
     if (document.token_enum_name) |name| allocator.free(name);
     document.tree.destroy();
@@ -107,7 +108,12 @@ pub fn deinit(document: *Document, allocator: std.mem.Allocator) void {
 }
 
 /// Replaces the document contents with a fresh parse of the given text.
-pub fn replace(document: *Document, allocator: std.mem.Allocator, version: i32, text: []const u8) Error!void {
+pub fn replace(
+    document: *Document,
+    allocator: Allocator,
+    version: i32,
+    text: []const u8,
+) Error!void {
     const parsed = try parseDocument(document.parser, text);
     errdefer parsed.tree.destroy();
 
@@ -125,10 +131,10 @@ pub fn replace(document: *Document, allocator: std.mem.Allocator, version: i32, 
 /// Applies incremental content changes and reparses against the edited tree.
 pub fn updateIncremental(
     document: *Document,
-    allocator: std.mem.Allocator,
+    allocator: Allocator,
     version: i32,
-    content_changes: []const types.TextDocumentContentChangeEvent,
-    offset_encoding: lsp.offsets.Encoding,
+    content_changes: []const TextDocumentContentChangeEvent,
+    offset_encoding: Encoding,
 ) Error!void {
     var applied_change = try diff.applyContentChangesWithEdits(
         allocator,
@@ -144,7 +150,11 @@ pub fn updateIncremental(
         edited_old_tree.edit(input_edit);
     }
 
-    const parsed = try parseDocumentIncremental(document.parser, applied_change.text.?, edited_old_tree);
+    const parsed = try parseDocumentIncremental(
+        document.parser,
+        applied_change.text.?,
+        edited_old_tree,
+    );
     errdefer parsed.tree.destroy();
 
     const new_source = applied_change.takeText();
@@ -168,11 +178,15 @@ pub fn updateIncremental(
 /// Resolves the best semantic symbol match at the requested position.
 pub fn resolveAtPosition(
     document: Document,
-    tags_query: *const ts.Query,
-    offset_encoding: lsp.offsets.Encoding,
-    position: types.Position,
+    tags_query: *const Query,
+    offset_encoding: Encoding,
+    position: Position,
 ) Resolution {
-    const source_index = lsp.offsets.positionToIndex(document.source, position, offset_encoding);
+    const source_index = lsp.offsets.positionToIndex(
+        document.source,
+        position,
+        offset_encoding,
+    );
     const point = tsPointFromIndex(document.source, source_index);
     const root = document.tree.rootNode();
     const raw_node = root.descendantForPointRange(point, point) orelse return .no_match;
@@ -184,21 +198,26 @@ pub fn resolveAtPosition(
         return .unsupported_zig_code;
     }
 
-    const cursor = ts.QueryCursor.create();
+    const cursor = QueryCursor.create();
     defer cursor.destroy();
     cursor.exec(tags_query, root);
 
-    const selected_nonterminal_name = if (grammarParticleContainingIndex(node, source_index)) |particle|
-        if (grammarParticleKind(particle) == .nonterminal)
-            normalizeSymbolName(sliceForNode(document.source, particle))
+    const selected_nonterminal_name =
+        if (grammarParticleContainingIndex(node, source_index)) |particle|
+            if (grammarParticleKind(particle) == .nonterminal)
+                normalizeSymbolName(sliceForNode(document.source, particle))
+            else
+                null
         else
-            null
-    else
-        null;
+            null;
     var selected_name_is_token_class = false;
     var best: ?SemanticSymbol = null;
     while (cursor.nextMatch()) |match| {
-        const candidate = semanticSymbolForMatch(tags_query, document.source, match) orelse continue;
+        const candidate = semanticSymbolForMatch(
+            tags_query,
+            document.source,
+            match,
+        ) orelse continue;
         if (candidate.kind == .token_class_definition) {
             if (selected_nonterminal_name) |selected_name| {
                 if (std.mem.eql(u8, candidate.symbol_name, selected_name)) {
@@ -241,18 +260,35 @@ pub fn hoverDirectiveForSymbol(document: Document, symbol: SemanticSymbol) ?[]co
         if (!std.mem.eql(u8, directive.kind(), "directive")) continue;
 
         if (tokenClassNameNode(directive)) |name_node| {
-            if (std.mem.eql(u8, symbol.symbol_name, sliceForNode(document.source, name_node))) {
+            if (std.mem.eql(
+                u8,
+                symbol.symbol_name,
+                sliceForNode(
+                    document.source,
+                    name_node,
+                ),
+            )) {
                 token_class_directive = sliceForNode(document.source, directive);
             }
         }
 
-        const directive_kind = directiveTypeKind(document.source, directive) orelse continue;
+        const directive_kind = directiveTypeKind(
+            document.source,
+            directive,
+        ) orelse continue;
         _ = directiveTypePayloadNode(directive) orelse continue;
         const directive_text = sliceForNode(document.source, directive);
         switch (directive_kind) {
             .symbol_type => {
-                const target = directiveNonterminalTypeTarget(document.source, directive) orelse continue;
-                if (std.mem.eql(u8, symbol.symbol_name, target)) explicit_type_directive = directive_text;
+                const target = directiveNonterminalTypeTarget(
+                    document.source,
+                    directive,
+                ) orelse continue;
+                if (std.mem.eql(
+                    u8,
+                    symbol.symbol_name,
+                    target,
+                )) explicit_type_directive = directive_text;
             },
             .default_type => default_type_directive = directive_text,
             .token_type => token_type_directive = directive_text,
@@ -260,7 +296,8 @@ pub fn hoverDirectiveForSymbol(document: Document, symbol: SemanticSymbol) ?[]co
     }
 
     return switch (symbol.kind) {
-        .rule_definition, .rule_reference => explicit_type_directive orelse default_type_directive,
+        .rule_definition, .rule_reference => explicit_type_directive orelse
+            default_type_directive,
         .token_class_definition, .token_class_reference => token_class_directive,
         .terminal_reference => token_type_directive,
         .action_definition, .action_implementation => unreachable,
@@ -270,13 +307,17 @@ pub fn hoverDirectiveForSymbol(document: Document, symbol: SemanticSymbol) ?[]co
 /// Resolves the best renameable grammar-side symbol at the requested position.
 pub fn renameSymbolAtPosition(
     document: Document,
-    rename_query: *const ts.Query,
-    tags_query: *const ts.Query,
-    offset_encoding: lsp.offsets.Encoding,
-    position: types.Position,
+    rename_query: *const Query,
+    tags_query: *const Query,
+    offset_encoding: Encoding,
+    position: Position,
 ) ?RenameSymbol {
     _ = rename_query;
-    const source_index = lsp.offsets.positionToIndex(document.source, position, offset_encoding);
+    const source_index = lsp.offsets.positionToIndex(
+        document.source,
+        position,
+        offset_encoding,
+    );
     const point = tsPointFromIndex(document.source, source_index);
     const root = document.tree.rootNode();
     const raw_node = root.descendantForPointRange(point, point) orelse return null;
@@ -287,7 +328,9 @@ pub fn renameSymbolAtPosition(
     const name_node = renameNodeContainingIndex(node, source_index) orelse return null;
     var kind = renameKindForNode(name_node) orelse return null;
     const symbol_name = normalizeSymbolName(sliceForNode(document.source, name_node));
-    if (kind == .nonterminal and document.findTokenClassDefinition(tags_query, symbol_name) != null) {
+    if (kind == .nonterminal and
+        document.findTokenClassDefinition(tags_query, symbol_name) != null)
+    {
         kind = .token_class;
     }
     return .{
@@ -300,10 +343,14 @@ pub fn renameSymbolAtPosition(
 /// Returns whether the requested position is within embedded Zig source.
 pub fn containsZigCodeAtPosition(
     document: Document,
-    offset_encoding: lsp.offsets.Encoding,
-    position: types.Position,
+    offset_encoding: Encoding,
+    position: Position,
 ) bool {
-    const source_index = lsp.offsets.positionToIndex(document.source, position, offset_encoding);
+    const source_index = lsp.offsets.positionToIndex(
+        document.source,
+        position,
+        offset_encoding,
+    );
     const point = tsPointFromIndex(document.source, source_index);
     const root = document.tree.rootNode();
     const raw_node = root.descendantForPointRange(point, point) orelse return false;
@@ -312,13 +359,18 @@ pub fn containsZigCodeAtPosition(
     return containsUnsupportedCode(node);
 }
 
-/// Finds the directive that assigns the semantic type of the grammar particle at a position.
+/// Finds the directive that assigns the semantic type of the grammar particle at a
+/// position.
 pub fn typeDefinitionAtPosition(
     document: Document,
-    offset_encoding: lsp.offsets.Encoding,
-    position: types.Position,
+    offset_encoding: Encoding,
+    position: Position,
 ) TypeDefinitionResolution {
-    const source_index = lsp.offsets.positionToIndex(document.source, position, offset_encoding);
+    const source_index = lsp.offsets.positionToIndex(
+        document.source,
+        position,
+        offset_encoding,
+    );
     const point = tsPointFromIndex(document.source, source_index);
     const root = document.tree.rootNode();
     const raw_node = root.descendantForPointRange(point, point) orelse return .no_match;
@@ -326,13 +378,14 @@ pub fn typeDefinitionAtPosition(
     const node = root.namedDescendantForPointRange(point, point) orelse return .no_match;
     if (containsUnsupportedCode(node)) return .unsupported_zig_code;
 
-    const particle = grammarParticleContainingIndex(node, source_index) orelse return .no_match;
+    const particle = grammarParticleContainingIndex(node, source_index) orelse
+        return .no_match;
     const particle_kind = grammarParticleKind(particle).?;
     const particle_name = sliceForNode(document.source, particle);
     var token_class = false;
-    var explicit_type: ?ts.Node = null;
-    var default_type: ?ts.Node = null;
-    var token_type: ?ts.Node = null;
+    var explicit_type: ?Node = null;
+    var default_type: ?Node = null;
+    var token_type: ?Node = null;
 
     const child_count = root.namedChildCount();
     var index: u32 = 0;
@@ -342,7 +395,14 @@ pub fn typeDefinitionAtPosition(
 
         if (particle_kind == .nonterminal) {
             if (tokenClassNameNode(directive)) |name_node| {
-                if (std.mem.eql(u8, particle_name, sliceForNode(document.source, name_node))) {
+                if (std.mem.eql(
+                    u8,
+                    particle_name,
+                    sliceForNode(
+                        document.source,
+                        name_node,
+                    ),
+                )) {
                     token_class = true;
                 }
             }
@@ -352,8 +412,13 @@ pub fn typeDefinitionAtPosition(
 
         switch (directiveTypeKind(document.source, directive) orelse continue) {
             .symbol_type => if (particle_kind == .nonterminal and !token_class) {
-                const target = directiveNonterminalTypeTargetNode(directive) orelse continue;
-                if (std.mem.eql(u8, particle_name, sliceForNode(document.source, target))) {
+                const target = directiveNonterminalTypeTargetNode(directive) orelse
+                    continue;
+                if (std.mem.eql(
+                    u8,
+                    particle_name,
+                    sliceForNode(document.source, target),
+                )) {
                     explicit_type = target;
                 }
             },
@@ -363,7 +428,8 @@ pub fn typeDefinitionAtPosition(
     }
 
     return switch (particle_kind) {
-        .nonterminal => if (if (token_class) token_type else explicit_type orelse default_type) |directive|
+        .nonterminal => if (if (token_class) token_type else explicit_type orelse
+            default_type) |directive|
             .{ .target = directive }
         else
             .no_match,
@@ -377,29 +443,42 @@ pub fn typeDefinitionAtPosition(
 /// Shows alias types and named-action signatures using Zig Markdown highlighting.
 pub fn typedHoverAtPosition(
     document: Document,
-    arena: std.mem.Allocator,
-    offset_encoding: lsp.offsets.Encoding,
-    position: types.Position,
-) OOM!?types.Hover {
+    arena: Allocator,
+    offset_encoding: Encoding,
+    position: Position,
+) OOM!?Hover {
     const source = document.source;
     const source_index = lsp.offsets.positionToIndex(source, position, offset_encoding);
     const point = tsPointFromIndex(source, source_index);
     const root = document.tree.rootNode();
     const node = root.namedDescendantForPointRange(point, point) orelse return null;
-    const code = if (std.mem.eql(u8, node.kind(), "zig_code")) node else ancestorOfKind(node, "zig_code");
+    const code = if (std.mem.eql(
+        u8,
+        node.kind(),
+        "zig_code",
+    )) node else ancestorOfKind(node, "zig_code");
     if (code != null and containingRule(node) == null) {
         const directive = ancestorOfKind(node, "directive") orelse return null;
         if (!hasDirectChildOfKind(directive, "impl_name")) return null;
     }
-    const code_alias = if (code) |body| try codeIdentifierAt(source, body, source_index, arena) else null;
+    const code_alias = if (code) |body| try codeIdentifierAt(
+        source,
+        body,
+        source_index,
+        arena,
+    ) else null;
     const is_alias = std.mem.eql(u8, node.kind(), "rule_alias");
-    if (!is_alias and code_alias == null and !std.mem.eql(u8, node.kind(), "action_name")) return null;
+    if (!is_alias and code_alias == null and !std.mem.eql(
+        u8,
+        node.kind(),
+        "action_name",
+    )) return null;
     if (!nodeContainsIndex(node, source_index)) return null;
 
     var type_table: TypeTable = .empty;
     defer type_table.deinit(arena);
     try collectTypeFacts(source, root, arena, &type_table);
-    var aliases: std.ArrayList(AliasTypeFact) = .empty;
+    var aliases: ArrayList(AliasTypeFact) = .empty;
     defer aliases.deinit(arena);
     var signatures: ActionSignatureTable = .empty;
     defer signatures.deinit(arena);
@@ -420,8 +499,12 @@ pub fn typedHoverAtPosition(
         } else blk: {
             const directive = ancestorOfKind(node, "directive") orelse return null;
             if (!hasDirectChildOfKind(directive, "impl_name")) return null;
-            const action = firstNamedChildOfKind(directive, "named_action") orelse return null;
-            const action_name = actionNameForNamedAction(source, action) orelse return null;
+            const action = firstNamedChildOfKind(
+                directive,
+                "named_action",
+            ) orelse return null;
+            const action_name = actionNameForNamedAction(source, action) orelse
+                return null;
             var slot: usize = 0;
             var index: u32 = 0;
             while (index < action.namedChildCount()) : (index += 1) {
@@ -430,7 +513,11 @@ pub fn typedHoverAtPosition(
                 defer slot += 1;
                 if (!std.mem.eql(u8, name, sliceForNode(source, child))) continue;
                 const fact = signatures.get(action_name, slot) orelse return null;
-                break :blk if (std.mem.eql(u8, name, fact.alias_name)) fact.type_value else null;
+                break :blk if (std.mem.eql(
+                    u8,
+                    name,
+                    fact.alias_name,
+                )) fact.type_value else null;
             }
             break :blk null;
         };
@@ -438,7 +525,11 @@ pub fn typedHoverAtPosition(
         return .{
             .contents = .{ .markup_content = .{
                 .kind = .markdown,
-                .value = try std.fmt.allocPrint(arena, "```zig\n{s}: {s}\n```", .{ name, type_value }),
+                .value = try std.fmt.allocPrint(
+                    arena,
+                    "```zig\n{s}: {s}\n```",
+                    .{ name, type_value },
+                ),
             } },
             .range = lsp.offsets.locToRange(source, loc, offset_encoding),
         };
@@ -459,23 +550,44 @@ pub fn typedHoverAtPosition(
                 const type_value = if (rule != null) blk: {
                     if (slot >= aliases.items.len) break :blk null;
                     const fact = aliases.items[slot];
-                    break :blk if (std.mem.eql(u8, name, fact.alias_name)) fact.type_value else null;
+                    break :blk if (std.mem.eql(
+                        u8,
+                        name,
+                        fact.alias_name,
+                    )) fact.type_value else null;
                 } else blk: {
                     const fact = signatures.get(action_name, slot) orelse break :blk null;
-                    break :blk if (std.mem.eql(u8, name, fact.alias_name)) fact.type_value else null;
+                    break :blk if (std.mem.eql(
+                        u8,
+                        name,
+                        fact.alias_name,
+                    )) fact.type_value else null;
                 };
                 slot += 1;
                 if (is_alias and !sameNode(node, child)) continue;
                 if (is_alias and type_value == null) return null;
-                text.writer.print("{s}: {s}", .{ name, type_value orelse "?" }) catch return error.OutOfMemory;
+                text.writer.print(
+                    "{s}: {s}",
+                    .{
+                        name,
+                        type_value orelse "?",
+                    },
+                ) catch return error.OutOfMemory;
                 if (is_alias) break;
             } else if (!is_alias) {
                 if (std.mem.eql(u8, kind, "action_name") or
                     std.mem.eql(u8, kind, "(") or std.mem.eql(u8, kind, ")"))
                 {
-                    text.writer.writeAll(sliceForNode(source, child)) catch return error.OutOfMemory;
+                    text.writer.writeAll(
+                        sliceForNode(source, child),
+                    ) catch return error.OutOfMemory;
                 } else if (std.mem.eql(u8, kind, ";") or std.mem.eql(u8, kind, ",")) {
-                    text.writer.print("{s} ", .{sliceForNode(source, child)}) catch return error.OutOfMemory;
+                    text.writer.print(
+                        "{s} ",
+                        .{
+                            sliceForNode(source, child),
+                        },
+                    ) catch return error.OutOfMemory;
                 }
             }
         }
@@ -484,26 +596,48 @@ pub fn typedHoverAtPosition(
         var high = aliases.items.len;
         while (low < high) {
             const mid = low + (high - low) / 2;
-            if (aliases.items[mid].alias_node.startByte() < node.startByte()) low = mid + 1 else high = mid;
+            if (aliases.items[mid].alias_node.startByte() < node.startByte()) low =
+                mid + 1 else high = mid;
         }
-        if (low == aliases.items.len or !sameNode(aliases.items[low].alias_node, node)) return null;
+        if (low == aliases.items.len or !sameNode(
+            aliases.items[low].alias_node,
+            node,
+        )) return null;
         const fact = aliases.items[low];
-        text.writer.print("{s}: {s}", .{ fact.alias_name, fact.type_value orelse return null }) catch return error.OutOfMemory;
+        text.writer.print(
+            "{s}: {s}",
+            .{
+                fact.alias_name,
+                fact.type_value orelse return null,
+            },
+        ) catch return error.OutOfMemory;
     }
     text.writer.writeAll("\n```") catch return error.OutOfMemory;
     return .{
-        .contents = .{ .markup_content = .{ .kind = .markdown, .value = try text.toOwnedSlice() } },
-        .range = lsp.offsets.locToRange(source, .{ .start = node.startByte(), .end = node.endByte() }, offset_encoding),
+        .contents = .{
+            .markup_content = .{
+                .kind = .markdown,
+                .value = try text.toOwnedSlice(),
+            },
+        },
+        .range = lsp.offsets.locToRange(
+            source,
+            .{
+                .start = node.startByte(),
+                .end = node.endByte(),
+            },
+            offset_encoding,
+        ),
     };
 }
 
 /// Builds grammar-side inlay hints for aliases with known Zitron value types.
 pub fn inlayHints(
     document: Document,
-    arena: std.mem.Allocator,
-    range: types.Range,
-    offset_encoding: lsp.offsets.Encoding,
-) OOM![]const types.InlayHint {
+    arena: Allocator,
+    range: Range,
+    offset_encoding: Encoding,
+) OOM![]const InlayHint {
     var type_table: TypeTable = .empty;
     defer type_table.deinit(arena);
     var action_signatures: ActionSignatureTable = .empty;
@@ -511,9 +645,15 @@ pub fn inlayHints(
 
     const root = document.tree.rootNode();
     try collectTypeFacts(document.source, root, arena, &type_table);
-    try collectActionSignatures(document.source, root, arena, &type_table, &action_signatures);
+    try collectActionSignatures(
+        document.source,
+        root,
+        arena,
+        &type_table,
+        &action_signatures,
+    );
 
-    var hints: std.ArrayList(types.InlayHint) = .empty;
+    var hints: ArrayList(InlayHint) = .empty;
     try collectAliasInlayHints(
         document.source,
         root,
@@ -528,35 +668,51 @@ pub fn inlayHints(
 }
 
 /// Finds the definition symbol for a named rule in this document.
-pub fn findRuleDefinition(document: Document, tags_query: *const ts.Query, symbol_name: []const u8) ?SemanticSymbol {
+pub fn findRuleDefinition(
+    document: Document,
+    tags_query: *const Query,
+    symbol_name: []const u8,
+) ?SemanticSymbol {
     return document.findDefinition(tags_query, symbol_name, .rule_definition);
 }
 
 /// Finds the defining `%token_class` directive name for a token class.
-pub fn findTokenClassDefinition(document: Document, tags_query: *const ts.Query, symbol_name: []const u8) ?SemanticSymbol {
+pub fn findTokenClassDefinition(
+    document: Document,
+    tags_query: *const Query,
+    symbol_name: []const u8,
+) ?SemanticSymbol {
     return document.findDefinition(tags_query, symbol_name, .token_class_definition);
 }
 
 /// Finds the definition symbol for a named action in this document.
-pub fn findActionDefinition(document: Document, tags_query: *const ts.Query, symbol_name: []const u8) ?SemanticSymbol {
+pub fn findActionDefinition(
+    document: Document,
+    tags_query: *const Query,
+    symbol_name: []const u8,
+) ?SemanticSymbol {
     return document.findDefinition(tags_query, symbol_name, .action_definition);
 }
 
 /// Returns the generated token enum name selected by `%token_enum`.
 pub fn tokenEnumName(
     document: *Document,
-    allocator: std.mem.Allocator,
-    token_enum_query: *const ts.Query,
+    allocator: Allocator,
+    token_enum_query: *const Query,
 ) OOM![]const u8 {
-    return document.token_enum_name orelse try document.refreshTokenEnumName(allocator, token_enum_query);
+    return document.token_enum_name orelse try document.refreshTokenEnumName(
+        allocator,
+        token_enum_query,
+    );
 }
 
+/// Refresh the cached token enum name from grammar directives.
 pub fn refreshTokenEnumName(
     document: *Document,
-    allocator: std.mem.Allocator,
-    token_enum_query: *const ts.Query,
+    allocator: Allocator,
+    token_enum_query: *const Query,
 ) OOM![]const u8 {
-    const cursor = ts.QueryCursor.create();
+    const cursor = QueryCursor.create();
     defer cursor.destroy();
     cursor.exec(token_enum_query, document.tree.rootNode());
 
@@ -565,7 +721,8 @@ pub fn refreshTokenEnumName(
         var directive_name: ?[]const u8 = null;
         var candidate_name: ?[]const u8 = null;
         for (match.captures) |capture| {
-            const capture_name = token_enum_query.captureNameForId(capture.index) orelse continue;
+            const capture_name =
+                token_enum_query.captureNameForId(capture.index) orelse continue;
             if (std.mem.eql(u8, capture_name, "directive"))
                 directive_name = sliceForNode(document.source, capture.node)
             else if (std.mem.eql(u8, capture_name, "name"))
@@ -588,26 +745,31 @@ pub fn refreshTokenEnumName(
 /// Builds same-document text edits for a grammar-side rename.
 pub fn renameEdits(
     document: Document,
-    rename_query: *const ts.Query,
-    arena: std.mem.Allocator,
+    rename_query: *const Query,
+    arena: Allocator,
     symbol: RenameSymbol,
     new_name: []const u8,
-    offset_encoding: lsp.offsets.Encoding,
-) OOM![]const types.TextEdit {
+    offset_encoding: Encoding,
+) OOM![]const TextEdit {
     if (symbol.kind == .alias) {
         return try aliasRenameEdits(document, arena, symbol, new_name, offset_encoding);
     }
 
-    var edits: std.ArrayList(types.TextEdit) = .empty;
-    var seen_starts: std.AutoHashMapUnmanaged(usize, void) = .empty;
+    var edits: ArrayList(TextEdit) = .empty;
+    var seen_starts: AutoHashMapUnmanaged(usize, void) = .empty;
     defer seen_starts.deinit(arena);
 
-    const cursor = ts.QueryCursor.create();
+    const cursor = QueryCursor.create();
     defer cursor.destroy();
     cursor.exec(rename_query, document.tree.rootNode());
 
     while (cursor.nextMatch()) |match| {
-        const candidate = renameSymbolForMatch(rename_query, document.source, null, match) orelse continue;
+        const candidate = renameSymbolForMatch(
+            rename_query,
+            document.source,
+            null,
+            match,
+        ) orelse continue;
         if (!renameKindsMatch(symbol.kind, candidate.kind)) continue;
         if (!std.mem.eql(u8, candidate.symbol_name, symbol.symbol_name)) continue;
 
@@ -616,7 +778,11 @@ pub fn renameEdits(
         if (gop.found_existing) continue;
 
         try edits.append(arena, .{
-            .range = renameRangeFromNode(document.source, candidate.name_node, offset_encoding),
+            .range = renameRangeFromNode(
+                document.source,
+                candidate.name_node,
+                offset_encoding,
+            ),
             .newText = new_name,
         });
     }
@@ -627,47 +793,59 @@ pub fn renameEdits(
 /// Returns the embedded Zig code ranges that belong to the selected alias rename.
 pub fn aliasCodeBlockRangesForRename(
     document: Document,
-    arena: std.mem.Allocator,
+    arena: Allocator,
     symbol: RenameSymbol,
-) OOM![]const ts.Range {
+) OOM![]const TsRange {
     if (symbol.kind != .alias) return &.{};
 
     var scope: AliasRenameScope = .empty;
     defer scope.deinit(arena);
     try scope.initForSymbol(arena, document.source, symbol.name_node);
 
-    var ranges: std.ArrayList(ts.Range) = .empty;
+    var ranges: ArrayList(TsRange) = .empty;
     errdefer ranges.deinit(arena);
-    var seen_starts: std.AutoHashMapUnmanaged(usize, void) = .empty;
+    var seen_starts: AutoHashMapUnmanaged(usize, void) = .empty;
     defer seen_starts.deinit(arena);
 
-    try collectAliasCodeBlockRanges(document.source, &scope, arena, &ranges, &seen_starts);
+    try collectAliasCodeBlockRanges(
+        document.source,
+        &scope,
+        arena,
+        &ranges,
+        &seen_starts,
+    );
     return try ranges.toOwnedSlice(arena);
 }
 
 /// Builds text edits for alias-overwrite marker comments in scoped code blocks.
 pub fn aliasMagicCommentEditsForRename(
     document: Document,
-    arena: std.mem.Allocator,
+    arena: Allocator,
     symbol: RenameSymbol,
     new_name: []const u8,
-    offset_encoding: lsp.offsets.Encoding,
-) OOM![]const types.TextEdit {
+    offset_encoding: Encoding,
+) OOM![]const TextEdit {
     if (symbol.kind != .alias) return &.{};
 
     var scope: AliasRenameScope = .empty;
     defer scope.deinit(arena);
     try scope.initForSymbol(arena, document.source, symbol.name_node);
 
-    var pairs: std.ArrayList(MagicCommentPair) = .empty;
+    var pairs: ArrayList(MagicCommentPair) = .empty;
     errdefer pairs.deinit(arena);
-    try collectMagicCommentPairs(document.source, &scope, symbol.symbol_name, arena, &pairs);
+    try collectMagicCommentPairs(
+        document.source,
+        &scope,
+        symbol.symbol_name,
+        arena,
+        &pairs,
+    );
     if (pairs.items.len == 0) return &.{};
 
     const code_ranges = try document.aliasCodeBlockRangesForRename(arena, symbol);
-    var edits: std.ArrayList(types.TextEdit) = .empty;
+    var edits: ArrayList(TextEdit) = .empty;
     errdefer edits.deinit(arena);
-    var seen_starts: std.AutoHashMapUnmanaged(usize, void) = .empty;
+    var seen_starts: AutoHashMapUnmanaged(usize, void) = .empty;
     defer seen_starts.deinit(arena);
 
     for (pairs.items) |pair| {
@@ -676,13 +854,25 @@ pub fn aliasMagicCommentEditsForRename(
             pair.rhs_alias,
         });
         const new_comment = try std.fmt.allocPrint(arena, "// {s}-overwrites-{s}\n", .{
-            if (std.mem.eql(u8, pair.lhs_alias, symbol.symbol_name)) new_name else pair.lhs_alias,
-            if (std.mem.eql(u8, pair.rhs_alias, symbol.symbol_name)) new_name else pair.rhs_alias,
+            if (std.mem.eql(
+                u8,
+                pair.lhs_alias,
+                symbol.symbol_name,
+            )) new_name else pair.lhs_alias,
+            if (std.mem.eql(
+                u8,
+                pair.rhs_alias,
+                symbol.symbol_name,
+            )) new_name else pair.rhs_alias,
         });
 
         for (code_ranges) |range| {
             var cursor: usize = range.start_byte;
-            while (std.mem.indexOf(u8, document.source[cursor..range.end_byte], old_comment)) |relative| {
+            while (std.mem.indexOf(
+                u8,
+                document.source[cursor..range.end_byte],
+                old_comment,
+            )) |relative| {
                 const start = cursor + relative;
                 const end = start + old_comment.len;
                 const gop = try seen_starts.getOrPut(arena, start);
@@ -706,13 +896,13 @@ pub fn aliasMagicCommentEditsForRename(
 /// Collects same-document references for the resolved semantic symbol.
 pub fn findReferences(
     document: Document,
-    tags_query: *const ts.Query,
-    arena: std.mem.Allocator,
+    tags_query: *const Query,
+    arena: Allocator,
     uri: []const u8,
     symbol: SemanticSymbol,
     include_declaration: bool,
-    offset_encoding: lsp.offsets.Encoding,
-) OOM!lsp.ResultType("textDocument/references") {
+    offset_encoding: Encoding,
+) OOM!ResultType("textDocument/references") {
     return document.findReferencesForSymbol(
         tags_query,
         arena,
@@ -727,12 +917,12 @@ pub fn findReferences(
 /// Collects same-document terminal references for a terminal identified by Zig analysis.
 pub fn findTerminalReferences(
     document: Document,
-    tags_query: *const ts.Query,
-    arena: std.mem.Allocator,
+    tags_query: *const Query,
+    arena: Allocator,
     uri: []const u8,
     terminal_name: []const u8,
-    offset_encoding: lsp.offsets.Encoding,
-) OOM!lsp.ResultType("textDocument/references") {
+    offset_encoding: Encoding,
+) OOM!ResultType("textDocument/references") {
     return document.findReferencesForSymbol(
         tags_query,
         arena,
@@ -746,22 +936,26 @@ pub fn findTerminalReferences(
 
 fn findReferencesForSymbol(
     document: Document,
-    tags_query: *const ts.Query,
-    arena: std.mem.Allocator,
+    tags_query: *const Query,
+    arena: Allocator,
     uri: []const u8,
     symbol_kind: SemanticKind,
     symbol_name: []const u8,
     include_declaration: bool,
-    offset_encoding: lsp.offsets.Encoding,
-) OOM!lsp.ResultType("textDocument/references") {
-    var references: std.ArrayList(types.Location) = .empty;
+    offset_encoding: Encoding,
+) OOM!ResultType("textDocument/references") {
+    var references: ArrayList(Location) = .empty;
 
-    const cursor = ts.QueryCursor.create();
+    const cursor = QueryCursor.create();
     defer cursor.destroy();
     cursor.exec(tags_query, document.tree.rootNode());
 
     while (cursor.nextMatch()) |match| {
-        const candidate = semanticSymbolForMatch(tags_query, document.source, match) orelse continue;
+        const candidate = semanticSymbolForMatch(
+            tags_query,
+            document.source,
+            match,
+        ) orelse continue;
         if (!std.mem.eql(u8, candidate.symbol_name, symbol_name)) continue;
 
         switch (symbol_kind) {
@@ -811,7 +1005,9 @@ fn findReferencesForSymbol(
                 }
             },
             .action_definition, .action_implementation => {
-                if (candidate.kind == .action_definition or candidate.kind == .action_implementation) {
+                if (candidate.kind == .action_definition or
+                    candidate.kind == .action_implementation)
+                {
                     try references.append(arena, document.locationForNode(
                         uri,
                         candidate.name_node,
@@ -822,18 +1018,26 @@ fn findReferencesForSymbol(
         }
     }
 
-    return if (references.items.len == 0) null else try references.toOwnedSlice(arena);
+    return if (references.items.len == 0)
+        null
+    else
+        try references.toOwnedSlice(arena);
 }
 
-/// Collects same-document highlights for directive names, grammar symbols, and named actions.
+/// Collects same-document highlights for directive names, grammar symbols, and named
+/// actions.
 pub fn documentHighlights(
     document: Document,
-    tags_query: *const ts.Query,
-    arena: std.mem.Allocator,
-    position: types.Position,
-    offset_encoding: lsp.offsets.Encoding,
-) OOM!?[]const types.DocumentHighlight {
-    const source_index = lsp.offsets.positionToIndex(document.source, position, offset_encoding);
+    tags_query: *const Query,
+    arena: Allocator,
+    position: Position,
+    offset_encoding: Encoding,
+) OOM!?[]const DocumentHighlight {
+    const source_index = lsp.offsets.positionToIndex(
+        document.source,
+        position,
+        offset_encoding,
+    );
     const point = tsPointFromIndex(document.source, source_index);
     const root = document.tree.rootNode();
     const raw_node = root.descendantForPointRange(point, point) orelse return null;
@@ -845,33 +1049,52 @@ pub fn documentHighlights(
 
     return switch (document.resolveAtPosition(tags_query, offset_encoding, position)) {
         .no_match, .unsupported_zig_code => null,
-        .symbol => |symbol| try document.symbolHighlights(tags_query, arena, symbol, offset_encoding),
+        .symbol => |symbol| try document.symbolHighlights(
+            tags_query,
+            arena,
+            symbol,
+            offset_encoding,
+        ),
     };
 }
 
 /// Collects document-local symbols for editor outlines and symbol pickers.
 pub fn documentSymbols(
     document: Document,
-    tags_query: *const ts.Query,
-    arena: std.mem.Allocator,
-    offset_encoding: lsp.offsets.Encoding,
-) OOM![]const types.DocumentSymbol {
-    var symbols: std.ArrayList(types.DocumentSymbol) = .empty;
+    tags_query: *const Query,
+    arena: Allocator,
+    offset_encoding: Encoding,
+) OOM![]const DocumentSymbol {
+    var symbols: ArrayList(DocumentSymbol) = .empty;
 
-    const cursor = ts.QueryCursor.create();
+    const cursor = QueryCursor.create();
     defer cursor.destroy();
     cursor.exec(tags_query, document.tree.rootNode());
 
     while (cursor.nextMatch()) |match| {
-        const candidate = semanticSymbolForMatch(tags_query, document.source, match) orelse continue;
-        if (candidate.kind == .rule_reference or candidate.kind == .token_class_reference or candidate.kind == .terminal_reference) continue;
+        const candidate = semanticSymbolForMatch(
+            tags_query,
+            document.source,
+            match,
+        ) orelse continue;
+        if (candidate.kind == .rule_reference or
+            candidate.kind == .token_class_reference or
+            candidate.kind == .terminal_reference) continue;
 
         try symbols.append(arena, .{
             .name = candidate.symbol_name,
             .detail = documentSymbolDetail(candidate.kind),
             .kind = documentSymbolKind(candidate.kind),
-            .range = rangeFromNode(document.source, candidate.semantic_node, offset_encoding),
-            .selectionRange = rangeFromNode(document.source, candidate.name_node, offset_encoding),
+            .range = rangeFromNode(
+                document.source,
+                candidate.semantic_node,
+                offset_encoding,
+            ),
+            .selectionRange = rangeFromNode(
+                document.source,
+                candidate.name_node,
+                offset_encoding,
+            ),
         });
     }
 
@@ -880,11 +1103,11 @@ pub fn documentSymbols(
 
 fn directiveHighlights(
     document: Document,
-    arena: std.mem.Allocator,
+    arena: Allocator,
     directive_name: []const u8,
-    offset_encoding: lsp.offsets.Encoding,
-) OOM!?[]const types.DocumentHighlight {
-    var highlights: std.ArrayList(types.DocumentHighlight) = .empty;
+    offset_encoding: Encoding,
+) OOM!?[]const DocumentHighlight {
+    var highlights: ArrayList(DocumentHighlight) = .empty;
 
     const root = document.tree.rootNode();
     const child_count = root.namedChildCount();
@@ -893,32 +1116,46 @@ fn directiveHighlights(
         const child = root.namedChild(index).?;
         if (!std.mem.eql(u8, child.kind(), "directive")) continue;
         const name_node = directiveNameChild(child) orelse continue;
-        if (!std.mem.eql(u8, sliceForNode(document.source, name_node), directive_name)) continue;
+        if (!std.mem.eql(
+            u8,
+            sliceForNode(
+                document.source,
+                name_node,
+            ),
+            directive_name,
+        )) continue;
         try highlights.append(arena, .{
             .range = directiveNameRange(document.source, name_node, offset_encoding),
         });
     }
 
-    return if (highlights.items.len == 0) null else try highlights.toOwnedSlice(arena);
+    return if (highlights.items.len == 0)
+        null
+    else
+        try highlights.toOwnedSlice(arena);
 }
 
 fn symbolHighlights(
     document: Document,
-    tags_query: *const ts.Query,
-    arena: std.mem.Allocator,
+    tags_query: *const Query,
+    arena: Allocator,
     symbol: SemanticSymbol,
-    offset_encoding: lsp.offsets.Encoding,
-) OOM!?[]const types.DocumentHighlight {
-    var highlights: std.ArrayList(types.DocumentHighlight) = .empty;
-    var seen_starts: std.AutoHashMapUnmanaged(usize, void) = .empty;
+    offset_encoding: Encoding,
+) OOM!?[]const DocumentHighlight {
+    var highlights: ArrayList(DocumentHighlight) = .empty;
+    var seen_starts: AutoHashMapUnmanaged(usize, void) = .empty;
     defer seen_starts.deinit(arena);
 
-    const cursor = ts.QueryCursor.create();
+    const cursor = QueryCursor.create();
     defer cursor.destroy();
     cursor.exec(tags_query, document.tree.rootNode());
 
     while (cursor.nextMatch()) |match| {
-        const candidate = semanticSymbolForMatch(tags_query, document.source, match) orelse continue;
+        const candidate = semanticSymbolForMatch(
+            tags_query,
+            document.source,
+            match,
+        ) orelse continue;
         if (!std.mem.eql(u8, candidate.symbol_name, symbol.symbol_name)) continue;
         if (!highlightKindsMatch(symbol.kind, candidate.kind)) continue;
 
@@ -932,16 +1169,19 @@ fn symbolHighlights(
         });
     }
 
-    return if (highlights.items.len == 0) null else try highlights.toOwnedSlice(arena);
+    return if (highlights.items.len == 0)
+        null
+    else
+        try highlights.toOwnedSlice(arena);
 }
 
 /// Builds an LSP location for the given syntax node in this document.
 pub fn locationForNode(
     document: Document,
     uri: []const u8,
-    node: ts.Node,
-    offset_encoding: lsp.offsets.Encoding,
-) types.Location {
+    node: Node,
+    offset_encoding: Encoding,
+) Location {
     return .{
         .uri = uri,
         .range = rangeFromNode(document.source, node, offset_encoding),
@@ -950,16 +1190,20 @@ pub fn locationForNode(
 
 fn findDefinition(
     document: Document,
-    tags_query: *const ts.Query,
+    tags_query: *const Query,
     symbol_name: []const u8,
     kind: SemanticKind,
 ) ?SemanticSymbol {
-    const cursor = ts.QueryCursor.create();
+    const cursor = QueryCursor.create();
     defer cursor.destroy();
     cursor.exec(tags_query, document.tree.rootNode());
 
     while (cursor.nextMatch()) |match| {
-        const candidate = semanticSymbolForMatch(tags_query, document.source, match) orelse continue;
+        const candidate = semanticSymbolForMatch(
+            tags_query,
+            document.source,
+            match,
+        ) orelse continue;
         if (candidate.kind != kind) continue;
         if (std.mem.eql(u8, candidate.symbol_name, symbol_name)) return candidate;
     }
@@ -967,7 +1211,7 @@ fn findDefinition(
     return null;
 }
 
-fn documentSymbolKind(kind: SemanticKind) types.SymbolKind {
+fn documentSymbolKind(kind: SemanticKind) SymbolKind {
     return switch (kind) {
         .rule_definition => .Class,
         .rule_reference => .Class,
@@ -991,21 +1235,30 @@ fn documentSymbolDetail(kind: SemanticKind) []const u8 {
     };
 }
 
-fn codeIdentifierAt(source: []const u8, code: ts.Node, index: usize, allocator: std.mem.Allocator) OOM!?lsp.offsets.Loc {
+fn codeIdentifierAt(
+    source: []const u8,
+    code: Node,
+    index: usize,
+    allocator: Allocator,
+) OOM!?Loc {
     const text = try allocator.dupeSentinel(u8, sliceForNode(source, code), 0);
     defer allocator.free(text);
-    var tokenizer = std.zig.Tokenizer.init(text);
+    var tokenizer = Tokenizer.init(text);
     const offset = index - code.startByte();
     while (true) {
         const token = tokenizer.next();
         if (token.tag == .eof or token.loc.start > offset) return null;
         if (token.loc.start <= offset and offset < token.loc.end) {
             if (token.tag != .identifier) return null;
-            return .{ .start = code.startByte() + token.loc.start, .end = code.startByte() + token.loc.end };
+            return .{
+                .start = code.startByte() + token.loc.start,
+                .end = code.startByte() + token.loc.end,
+            };
         }
     }
 }
 
+/// Declared symbol types and grammar-wide type defaults.
 const TypeTable = struct {
     const empty: TypeTable = .{
         .symbol_types = .empty,
@@ -1013,20 +1266,31 @@ const TypeTable = struct {
         .default_type = "void",
     };
 
-    symbol_types: std.StringHashMapUnmanaged(?[]const u8),
+    symbol_types: StringHashMapUnmanaged(?[]const u8),
     token_type: ?[]const u8,
     default_type: ?[]const u8,
 
-    fn deinit(table: *TypeTable, allocator: std.mem.Allocator) void {
+    fn deinit(table: *TypeTable, allocator: Allocator) void {
         table.symbol_types.deinit(allocator);
     }
 
-    fn putSymbolType(table: *TypeTable, allocator: std.mem.Allocator, symbol: []const u8, type_value: ?[]const u8) OOM!void {
+    fn putSymbolType(
+        table: *TypeTable,
+        allocator: Allocator,
+        symbol: []const u8,
+        type_value: ?[]const u8,
+    ) OOM!void {
         try table.symbol_types.put(allocator, symbol, type_value);
     }
 
-    fn typeForParticle(table: *const TypeTable, source: []const u8, particle: ts.Node) ?[]const u8 {
-        if (table.symbol_types.get(sliceForNode(source, particle))) |type_value| return type_value;
+    fn typeForParticle(
+        table: *const TypeTable,
+        source: []const u8,
+        particle: Node,
+    ) ?[]const u8 {
+        if (table.symbol_types.get(
+            sliceForNode(source, particle),
+        )) |type_value| return type_value;
         return switch (grammarParticleKind(particle) orelse return null) {
             .nonterminal => table.default_type,
             .terminal, .multiterminal => table.token_type,
@@ -1034,24 +1298,28 @@ const TypeTable = struct {
     }
 };
 
+/// Grammar symbol categories used for type resolution.
 const GrammarParticleKind = enum {
     nonterminal,
     terminal,
     multiterminal,
 };
 
+/// Type declarations recognized in grammar directives.
 const DirectiveTypeKind = enum {
     symbol_type,
     token_type,
     default_type,
 };
 
+/// An alias occurrence and its resolved grammar type.
 const AliasTypeFact = struct {
     alias_name: []const u8,
-    alias_node: ts.Node,
+    alias_node: Node,
     type_value: ?[]const u8,
 };
 
+/// One typed alias in an action signature.
 const ActionAliasType = struct {
     action_name: []const u8,
     slot_index: usize,
@@ -1059,12 +1327,13 @@ const ActionAliasType = struct {
     type_value: []const u8,
 };
 
+/// Alias types indexed by action name and argument slot.
 const ActionSignatureTable = struct {
     const empty: ActionSignatureTable = .{ .items = .empty };
 
-    items: std.StringHashMapUnmanaged(std.ArrayList(?ActionAliasType)),
+    items: StringHashMapUnmanaged(ArrayList(?ActionAliasType)),
 
-    fn deinit(table: *ActionSignatureTable, allocator: std.mem.Allocator) void {
+    fn deinit(table: *ActionSignatureTable, allocator: Allocator) void {
         var iterator = table.items.valueIterator();
         while (iterator.next()) |slots| slots.deinit(allocator);
         table.items.deinit(allocator);
@@ -1072,7 +1341,7 @@ const ActionSignatureTable = struct {
 
     fn put(
         table: *ActionSignatureTable,
-        allocator: std.mem.Allocator,
+        allocator: Allocator,
         action_name: []const u8,
         slot_index: usize,
         alias_name: []const u8,
@@ -1094,16 +1363,23 @@ const ActionSignatureTable = struct {
         };
     }
 
-    fn get(table: *const ActionSignatureTable, action_name: []const u8, slot_index: usize) ?ActionAliasType {
+    fn get(
+        table: *const ActionSignatureTable,
+        action_name: []const u8,
+        slot_index: usize,
+    ) ?ActionAliasType {
         const slots = table.items.get(action_name) orelse return null;
-        return if (slot_index < slots.items.len) slots.items[slot_index] else null;
+        return if (slot_index < slots.items.len)
+            slots.items[slot_index]
+        else
+            null;
     }
 };
 
 fn collectTypeFacts(
     source: []const u8,
-    root: ts.Node,
-    allocator: std.mem.Allocator,
+    root: Node,
+    allocator: Allocator,
     type_table: *TypeTable,
 ) OOM!void {
     const child_count = root.namedChildCount();
@@ -1116,7 +1392,8 @@ fn collectTypeFacts(
         const type_value = directiveTypePayload(source, directive) orelse continue;
         switch (directive_kind) {
             .symbol_type => {
-                const symbol = directiveNonterminalTypeTarget(source, directive) orelse continue;
+                const symbol =
+                    directiveNonterminalTypeTarget(source, directive) orelse continue;
                 try type_table.putSymbolType(allocator, symbol, type_value);
             },
             .token_type => type_table.token_type = type_value,
@@ -1128,14 +1405,18 @@ fn collectTypeFacts(
     while (index < child_count) : (index += 1) {
         const directive = root.namedChild(index).?;
         const name_node = tokenClassNameNode(directive) orelse continue;
-        try type_table.putSymbolType(allocator, sliceForNode(source, name_node), type_table.token_type);
+        try type_table.putSymbolType(
+            allocator,
+            sliceForNode(source, name_node),
+            type_table.token_type,
+        );
     }
 }
 
 fn collectActionSignatures(
     source: []const u8,
-    root: ts.Node,
-    allocator: std.mem.Allocator,
+    root: Node,
+    allocator: Allocator,
     type_table: *const TypeTable,
     action_signatures: *ActionSignatureTable,
 ) OOM!void {
@@ -1145,7 +1426,7 @@ fn collectActionSignatures(
         const rule = root.namedChild(index).?;
         if (!isRuleNode(rule)) continue;
 
-        var rule_alias_types: std.ArrayList(AliasTypeFact) = .empty;
+        var rule_alias_types: ArrayList(AliasTypeFact) = .empty;
         defer rule_alias_types.deinit(allocator);
         try collectRuleAliasTypes(source, rule, allocator, type_table, &rule_alias_types);
 
@@ -1178,42 +1459,66 @@ fn collectActionSignatures(
 
 fn collectAliasInlayHints(
     source: []const u8,
-    root: ts.Node,
-    range: types.Range,
-    offset_encoding: lsp.offsets.Encoding,
-    allocator: std.mem.Allocator,
+    root: Node,
+    range: Range,
+    offset_encoding: Encoding,
+    allocator: Allocator,
     type_table: *const TypeTable,
     action_signatures: *const ActionSignatureTable,
-    hints: *std.ArrayList(types.InlayHint),
+    hints: *ArrayList(InlayHint),
 ) OOM!void {
     const child_count = root.namedChildCount();
     var index: u32 = 0;
     while (index < child_count) : (index += 1) {
         const child = root.namedChild(index).?;
         if (isRuleNode(child)) {
-            try appendRuleInlayHints(source, child, range, offset_encoding, allocator, type_table, hints);
+            try appendRuleInlayHints(
+                source,
+                child,
+                range,
+                offset_encoding,
+                allocator,
+                type_table,
+                hints,
+            );
         } else if (std.mem.eql(u8, child.kind(), "directive")) {
-            try appendImplInlayHints(source, child, range, offset_encoding, allocator, action_signatures, hints);
+            try appendImplInlayHints(
+                source,
+                child,
+                range,
+                offset_encoding,
+                allocator,
+                action_signatures,
+                hints,
+            );
         }
     }
 }
 
 fn appendRuleInlayHints(
     source: []const u8,
-    rule: ts.Node,
-    range: types.Range,
-    offset_encoding: lsp.offsets.Encoding,
-    allocator: std.mem.Allocator,
+    rule: Node,
+    range: Range,
+    offset_encoding: Encoding,
+    allocator: Allocator,
     type_table: *const TypeTable,
-    hints: *std.ArrayList(types.InlayHint),
+    hints: *ArrayList(InlayHint),
 ) OOM!void {
-    var rule_alias_types: std.ArrayList(AliasTypeFact) = .empty;
+    var rule_alias_types: ArrayList(AliasTypeFact) = .empty;
     defer rule_alias_types.deinit(allocator);
     try collectRuleAliasTypes(source, rule, allocator, type_table, &rule_alias_types);
 
     for (rule_alias_types.items) |alias_type| {
         if (alias_type.alias_node.startByte() < rule.startByte()) continue;
-        try appendInlayHint(source, alias_type.alias_node, alias_type.type_value orelse continue, range, offset_encoding, allocator, hints);
+        try appendInlayHint(
+            source,
+            alias_type.alias_node,
+            alias_type.type_value orelse continue,
+            range,
+            offset_encoding,
+            allocator,
+            hints,
+        );
     }
 
     const action = firstNamedChildOfKind(rule, "named_action") orelse return;
@@ -1227,20 +1532,32 @@ fn appendRuleInlayHints(
 
         if (slot_index >= rule_alias_types.items.len) continue;
         const rule_alias = rule_alias_types.items[slot_index];
-        if (!std.mem.eql(u8, sliceForNode(source, child), rule_alias.alias_name)) continue;
+        if (!std.mem.eql(
+            u8,
+            sliceForNode(source, child),
+            rule_alias.alias_name,
+        )) continue;
 
-        try appendInlayHint(source, child, rule_alias.type_value orelse continue, range, offset_encoding, allocator, hints);
+        try appendInlayHint(
+            source,
+            child,
+            rule_alias.type_value orelse continue,
+            range,
+            offset_encoding,
+            allocator,
+            hints,
+        );
     }
 }
 
 fn appendImplInlayHints(
     source: []const u8,
-    directive: ts.Node,
-    range: types.Range,
-    offset_encoding: lsp.offsets.Encoding,
-    allocator: std.mem.Allocator,
+    directive: Node,
+    range: Range,
+    offset_encoding: Encoding,
+    allocator: Allocator,
     action_signatures: *const ActionSignatureTable,
-    hints: *std.ArrayList(types.InlayHint),
+    hints: *ArrayList(InlayHint),
 ) OOM!void {
     if (!hasDirectChildOfKind(directive, "impl_name")) return;
     const action = firstNamedChildOfKind(directive, "named_action") orelse return;
@@ -1254,24 +1571,43 @@ fn appendImplInlayHints(
         if (!std.mem.eql(u8, child.kind(), "rule_alias")) continue;
         defer slot_index += 1;
 
-        const action_type = action_signatures.get(action_name, slot_index) orelse continue;
-        if (!std.mem.eql(u8, sliceForNode(source, child), action_type.alias_name)) continue;
+        const action_type = action_signatures.get(action_name, slot_index) orelse
+            continue;
+        if (!std.mem.eql(
+            u8,
+            sliceForNode(source, child),
+            action_type.alias_name,
+        )) continue;
 
-        try appendInlayHint(source, child, action_type.type_value, range, offset_encoding, allocator, hints);
+        try appendInlayHint(
+            source,
+            child,
+            action_type.type_value,
+            range,
+            offset_encoding,
+            allocator,
+            hints,
+        );
     }
 }
 
 fn collectRuleAliasTypes(
     source: []const u8,
-    rule: ts.Node,
-    allocator: std.mem.Allocator,
+    rule: Node,
+    allocator: Allocator,
     type_table: *const TypeTable,
-    alias_types: *std.ArrayList(AliasTypeFact),
+    alias_types: *ArrayList(AliasTypeFact),
 ) OOM!void {
     if (std.mem.eql(u8, rule.kind(), "ditto_rule")) {
         if (masterRuleForDittoRun(rule)) |master| {
             if (firstNamedChildOfKind(master, "lhs")) |lhs| {
-                try collectParticleAliasTypes(source, lhs, allocator, type_table, alias_types);
+                try collectParticleAliasTypes(
+                    source,
+                    lhs,
+                    allocator,
+                    type_table,
+                    alias_types,
+                );
             }
         }
     }
@@ -1287,10 +1623,10 @@ fn collectRuleAliasTypes(
 
 fn collectParticleAliasTypes(
     source: []const u8,
-    node: ts.Node,
-    allocator: std.mem.Allocator,
+    node: Node,
+    allocator: Allocator,
     type_table: *const TypeTable,
-    alias_types: *std.ArrayList(AliasTypeFact),
+    alias_types: *ArrayList(AliasTypeFact),
 ) OOM!void {
     var pending_type: ?[]const u8 = null;
     const child_count = node.namedChildCount();
@@ -1314,14 +1650,18 @@ fn collectParticleAliasTypes(
 
 fn appendInlayHint(
     source: []const u8,
-    alias_node: ts.Node,
+    alias_node: Node,
     type_value: []const u8,
-    range: types.Range,
-    offset_encoding: lsp.offsets.Encoding,
-    allocator: std.mem.Allocator,
-    hints: *std.ArrayList(types.InlayHint),
+    range: Range,
+    offset_encoding: Encoding,
+    allocator: Allocator,
+    hints: *ArrayList(InlayHint),
 ) OOM!void {
-    const position = lsp.offsets.indexToPosition(source, alias_node.endByte(), offset_encoding);
+    const position = lsp.offsets.indexToPosition(
+        source,
+        alias_node.endByte(),
+        offset_encoding,
+    );
     if (!positionInRange(position, range)) return;
 
     try hints.append(allocator, .{
@@ -1331,7 +1671,7 @@ fn appendInlayHint(
     });
 }
 
-fn directiveTypeKind(source: []const u8, directive: ts.Node) ?DirectiveTypeKind {
+fn directiveTypeKind(source: []const u8, directive: Node) ?DirectiveTypeKind {
     const child_count = directive.namedChildCount();
     var index: u32 = 0;
     while (index < child_count) : (index += 1) {
@@ -1346,11 +1686,14 @@ fn directiveTypeKind(source: []const u8, directive: ts.Node) ?DirectiveTypeKind 
     return null;
 }
 
-fn directiveNonterminalTypeTarget(source: []const u8, directive: ts.Node) ?[]const u8 {
-    return sliceForNode(source, directiveNonterminalTypeTargetNode(directive) orelse return null);
+fn directiveNonterminalTypeTarget(source: []const u8, directive: Node) ?[]const u8 {
+    return sliceForNode(
+        source,
+        directiveNonterminalTypeTargetNode(directive) orelse return null,
+    );
 }
 
-fn directiveNonterminalTypeTargetNode(directive: ts.Node) ?ts.Node {
+fn directiveNonterminalTypeTargetNode(directive: Node) ?Node {
     const child_count = directive.namedChildCount();
     var seen_name = false;
     var index: u32 = 0;
@@ -1365,14 +1708,14 @@ fn directiveNonterminalTypeTargetNode(directive: ts.Node) ?ts.Node {
     return null;
 }
 
-fn tokenClassNameNode(directive: ts.Node) ?ts.Node {
+fn tokenClassNameNode(directive: Node) ?Node {
     if (!std.mem.eql(u8, directive.kind(), "directive")) return null;
     _ = firstNamedChildOfKind(directive, "arg_directive_name") orelse return null;
     _ = firstNamedChildOfKind(directive, "multiterminal") orelse return null;
     return firstNamedChildOfKind(directive, "nonterminal");
 }
 
-fn directiveTypePayload(source: []const u8, directive: ts.Node) ?[]const u8 {
+fn directiveTypePayload(source: []const u8, directive: Node) ?[]const u8 {
     const leaf = directiveTypePayloadNode(directive) orelse return null;
     const value = sliceForNode(source, leaf);
     if (std.mem.eql(u8, leaf.kind(), "string")) {
@@ -1383,8 +1726,8 @@ fn directiveTypePayload(source: []const u8, directive: ts.Node) ?[]const u8 {
     return value;
 }
 
-fn directiveTypePayloadNode(directive: ts.Node) ?ts.Node {
-    var maybe_payload: ?ts.Node = null;
+fn directiveTypePayloadNode(directive: Node) ?Node {
+    var maybe_payload: ?Node = null;
     const child_count = directive.namedChildCount();
     var index: u32 = 0;
     while (index < child_count) : (index += 1) {
@@ -1406,7 +1749,7 @@ fn directiveTypePayloadNode(directive: ts.Node) ?ts.Node {
     return null;
 }
 
-fn isDirectiveNameNode(node: ts.Node) bool {
+fn isDirectiveNameNode(node: Node) bool {
     const kind = node.kind();
     return std.mem.eql(u8, kind, "arg_directive_name") or
         std.mem.eql(u8, kind, "directive_name") or
@@ -1414,7 +1757,7 @@ fn isDirectiveNameNode(node: ts.Node) bool {
         std.mem.eql(u8, kind, "bad_directive_name");
 }
 
-fn grammarParticleKind(node: ts.Node) ?GrammarParticleKind {
+fn grammarParticleKind(node: Node) ?GrammarParticleKind {
     const kind = node.kind();
     if (std.mem.eql(u8, kind, "nonterminal")) return .nonterminal;
     if (std.mem.eql(u8, kind, "terminal")) return .terminal;
@@ -1422,30 +1765,37 @@ fn grammarParticleKind(node: ts.Node) ?GrammarParticleKind {
     return null;
 }
 
-fn grammarParticleContainingIndex(node: ts.Node, source_index: usize) ?ts.Node {
+fn grammarParticleContainingIndex(node: Node, source_index: usize) ?Node {
     var cursor = node;
     while (true) {
-        if (nodeContainsIndex(cursor, source_index) and grammarParticleKind(cursor) != null) {
+        if (nodeContainsIndex(cursor, source_index) and
+            grammarParticleKind(cursor) != null)
+        {
             return cursor;
         }
         cursor = cursor.parent() orelse return null;
     }
 }
 
-fn positionInRange(position: types.Position, range: types.Range) bool {
-    return !positionLessThan(position, range.start) and positionLessThan(position, range.end);
+fn positionInRange(position: Position, range: Range) bool {
+    return !positionLessThan(position, range.start) and
+        positionLessThan(position, range.end);
 }
 
-fn positionLessThan(lhs: types.Position, rhs: types.Position) bool {
+fn positionLessThan(lhs: Position, rhs: Position) bool {
     return lhs.line < rhs.line or
         (lhs.line == rhs.line and lhs.character < rhs.character);
 }
 
-fn parseDocument(parser: *ts.Parser, source: []const u8) Error!ParsedDocument {
+fn parseDocument(parser: *Parser, source: []const u8) Error!ParsedDocument {
     return parseDocumentIncremental(parser, source, null);
 }
 
-fn parseDocumentIncremental(parser: *ts.Parser, source: []const u8, old_tree: ?*const ts.Tree) Error!ParsedDocument {
+fn parseDocumentIncremental(
+    parser: *Parser,
+    source: []const u8,
+    old_tree: ?*const Tree,
+) Error!ParsedDocument {
     const tree = parser.parseString(source, old_tree) orelse return error.ParseFailed;
     const root = tree.rootNode();
     return .{
@@ -1458,13 +1808,13 @@ fn parseDocumentIncremental(parser: *ts.Parser, source: []const u8, old_tree: ?*
 }
 
 fn semanticSymbolForMatch(
-    query: *const ts.Query,
+    query: *const Query,
     source: []const u8,
-    match: ts.Query.Match,
+    match: Query.Match,
 ) ?SemanticSymbol {
     var semantic_capture_name: ?[]const u8 = null;
-    var semantic_node: ?ts.Node = null;
-    var name_node: ?ts.Node = null;
+    var semantic_node: ?Node = null;
+    var name_node: ?Node = null;
 
     for (match.captures) |capture| {
         const capture_name = query.captureNameForId(capture.index) orelse continue;
@@ -1494,10 +1844,10 @@ fn semanticSymbolForMatch(
 }
 
 fn renameSymbolForMatch(
-    query: *const ts.Query,
+    query: *const Query,
     source: []const u8,
     source_index: ?usize,
-    match: ts.Query.Match,
+    match: Query.Match,
 ) ?RenameSymbol {
     for (match.captures) |capture| {
         const capture_name = query.captureNameForId(capture.index) orelse continue;
@@ -1517,24 +1867,37 @@ fn renameSymbolForMatch(
 
 fn semanticKindForCaptureName(capture_name: []const u8) ?SemanticKind {
     if (std.mem.eql(u8, capture_name, "definition.class")) return .rule_definition;
-    if (std.mem.eql(u8, capture_name, "definition.constant")) return .token_class_definition;
+    if (std.mem.eql(
+        u8,
+        capture_name,
+        "definition.constant",
+    )) return .token_class_definition;
     if (std.mem.eql(u8, capture_name, "reference.class")) return .rule_reference;
     if (std.mem.eql(u8, capture_name, "reference.enum")) return .terminal_reference;
     if (std.mem.eql(u8, capture_name, "definition.interface")) return .action_definition;
-    if (std.mem.eql(u8, capture_name, "reference.implementation")) return .action_implementation;
+    if (std.mem.eql(
+        u8,
+        capture_name,
+        "reference.implementation",
+    )) return .action_implementation;
     return null;
 }
 
 fn highlightKindsMatch(selected: SemanticKind, candidate: SemanticKind) bool {
+    const token_class = candidate == .token_class_definition;
     return switch (selected) {
-        .rule_definition, .rule_reference => candidate == .rule_definition or candidate == .rule_reference,
-        .token_class_definition, .token_class_reference => candidate == .token_class_definition or candidate == .rule_reference,
+        .rule_definition, .rule_reference => candidate == .rule_definition or
+            candidate == .rule_reference,
+        .token_class_definition,
+        .token_class_reference,
+        => token_class or candidate == .rule_reference,
         .terminal_reference => candidate == .terminal_reference,
-        .action_definition, .action_implementation => candidate == .action_definition or candidate == .action_implementation,
+        .action_definition, .action_implementation => candidate == .action_definition or
+            candidate == .action_implementation,
     };
 }
 
-fn highlightKindForSemanticKind(kind: SemanticKind) ?types.DocumentHighlight.Kind {
+fn highlightKindForSemanticKind(kind: SemanticKind) ?DocumentHighlight.Kind {
     return switch (kind) {
         .rule_definition => .Write,
         .rule_reference => .Read,
@@ -1544,7 +1907,7 @@ fn highlightKindForSemanticKind(kind: SemanticKind) ?types.DocumentHighlight.Kin
     };
 }
 
-fn renameKindForNode(node: ts.Node) ?RenameKind {
+fn renameKindForNode(node: Node) ?RenameKind {
     const kind = node.kind();
     if (std.mem.eql(u8, kind, "action_name")) return .action;
     if (std.mem.eql(u8, kind, "rule_alias")) return .alias;
@@ -1558,16 +1921,19 @@ fn renameKindsMatch(selected: RenameKind, candidate: RenameKind) bool {
         (selected == .token_class and candidate == .nonterminal);
 }
 
-fn renameNodeContainingIndex(node: ts.Node, source_index: usize) ?ts.Node {
+fn renameNodeContainingIndex(node: Node, source_index: usize) ?Node {
     var cursor = node;
     while (true) {
-        if (nodeContainsIndex(cursor, source_index) and renameKindForNode(cursor) != null) {
+        if (nodeContainsIndex(cursor, source_index) and
+            renameKindForNode(cursor) != null)
+        {
             return cursor;
         }
         cursor = cursor.parent() orelse return null;
     }
 }
 
+/// Grammar nodes that share an alias rename scope.
 const AliasRenameScope = struct {
     const empty: AliasRenameScope = .{
         .rule_starts = .empty,
@@ -1577,13 +1943,13 @@ const AliasRenameScope = struct {
         .action_names = .empty,
     };
 
-    rule_starts: std.AutoHashMapUnmanaged(usize, void),
-    directive_starts: std.AutoHashMapUnmanaged(usize, void),
-    rules: std.ArrayList(ts.Node),
-    impl_directives: std.ArrayList(ts.Node),
-    action_names: std.ArrayList([]const u8),
+    rule_starts: AutoHashMapUnmanaged(usize, void),
+    directive_starts: AutoHashMapUnmanaged(usize, void),
+    rules: ArrayList(Node),
+    impl_directives: ArrayList(Node),
+    action_names: ArrayList([]const u8),
 
-    fn deinit(scope: *AliasRenameScope, allocator: std.mem.Allocator) void {
+    fn deinit(scope: *AliasRenameScope, allocator: Allocator) void {
         scope.rule_starts.deinit(allocator);
         scope.directive_starts.deinit(allocator);
         scope.rules.deinit(allocator);
@@ -1594,9 +1960,9 @@ const AliasRenameScope = struct {
 
     fn initForSymbol(
         scope: *AliasRenameScope,
-        allocator: std.mem.Allocator,
+        allocator: Allocator,
         source: []const u8,
-        alias_node: ts.Node,
+        alias_node: Node,
     ) OOM!void {
         const root = alias_node.tree.rootNode();
         if (ancestorOfKind(alias_node, "named_action")) |action| {
@@ -1604,43 +1970,73 @@ const AliasRenameScope = struct {
                 try scope.addActionName(allocator, action_name);
                 try collectRulesForAction(source, root, action_name, allocator, scope);
                 if (isFirstActionAlias(action, alias_node)) {
-                    try collectDittoRunsForAction(allocator, source, root, action_name, scope);
+                    try collectDittoRunsForAction(
+                        allocator,
+                        source,
+                        root,
+                        action_name,
+                        scope,
+                    );
                 }
             }
         } else if (containingRule(alias_node)) |rule| {
             try scope.addRule(allocator, rule);
             try collectActionNamesInNode(rule, source, allocator, scope);
-            if (std.mem.eql(u8, rule.kind(), "grammar_rule") and isLhsAlias(rule, alias_node)) {
+            if (std.mem.eql(
+                u8,
+                rule.kind(),
+                "grammar_rule",
+            ) and isLhsAlias(rule, alias_node)) {
                 try collectDittoRunAliases(allocator, source, rule, scope);
             }
         }
 
         var index: usize = 0;
         while (index < scope.action_names.items.len) : (index += 1) {
-            try collectRulesForAction(source, root, scope.action_names.items[index], allocator, scope);
+            try collectRulesForAction(
+                source,
+                root,
+                scope.action_names.items[index],
+                allocator,
+                scope,
+            );
         }
         index = 0;
         while (index < scope.action_names.items.len) : (index += 1) {
-            try collectImplDirectivesForAction(root, source, scope.action_names.items[index], allocator, scope);
+            try collectImplDirectivesForAction(
+                root,
+                source,
+                scope.action_names.items[index],
+                allocator,
+                scope,
+            );
         }
     }
 
-    fn addRule(scope: *AliasRenameScope, allocator: std.mem.Allocator, rule: ts.Node) OOM!void {
+    fn addRule(scope: *AliasRenameScope, allocator: Allocator, rule: Node) OOM!void {
         const gop = try scope.rule_starts.getOrPut(allocator, rule.startByte());
         if (!gop.found_existing) try scope.rules.append(allocator, rule);
     }
 
-    fn addImplDirective(scope: *AliasRenameScope, allocator: std.mem.Allocator, directive: ts.Node) OOM!void {
+    fn addImplDirective(
+        scope: *AliasRenameScope,
+        allocator: Allocator,
+        directive: Node,
+    ) OOM!void {
         const gop = try scope.directive_starts.getOrPut(allocator, directive.startByte());
         if (!gop.found_existing) try scope.impl_directives.append(allocator, directive);
     }
 
-    fn addActionName(scope: *AliasRenameScope, allocator: std.mem.Allocator, action_name: []const u8) OOM!void {
+    fn addActionName(
+        scope: *AliasRenameScope,
+        allocator: Allocator,
+        action_name: []const u8,
+    ) OOM!void {
         if (containsSlice(scope.action_names.items, action_name)) return;
         try scope.action_names.append(allocator, action_name);
     }
 
-    fn hasRule(scope: *const AliasRenameScope, rule: ts.Node) bool {
+    fn hasRule(scope: *const AliasRenameScope, rule: Node) bool {
         return scope.rule_starts.contains(rule.startByte());
     }
 
@@ -1651,18 +2047,18 @@ const AliasRenameScope = struct {
 
 fn aliasRenameEdits(
     document: Document,
-    arena: std.mem.Allocator,
+    arena: Allocator,
     symbol: RenameSymbol,
     new_name: []const u8,
-    offset_encoding: lsp.offsets.Encoding,
-) OOM![]const types.TextEdit {
+    offset_encoding: Encoding,
+) OOM![]const TextEdit {
     var scope: AliasRenameScope = .empty;
     defer scope.deinit(arena);
     try scope.initForSymbol(arena, document.source, symbol.name_node);
 
-    var edits: std.ArrayList(types.TextEdit) = .empty;
+    var edits: ArrayList(TextEdit) = .empty;
     errdefer edits.deinit(arena);
-    var seen_starts: std.AutoHashMapUnmanaged(usize, void) = .empty;
+    var seen_starts: AutoHashMapUnmanaged(usize, void) = .empty;
     defer seen_starts.deinit(arena);
 
     for (scope.rules.items) |rule| {
@@ -1693,19 +2089,27 @@ fn aliasRenameEdits(
 }
 
 fn collectAliasRenameEdits(
-    node: ts.Node,
+    node: Node,
     source: []const u8,
     alias_name: []const u8,
     new_name: []const u8,
-    arena: std.mem.Allocator,
-    edits: *std.ArrayList(types.TextEdit),
-    seen_starts: *std.AutoHashMapUnmanaged(usize, void),
-    offset_encoding: lsp.offsets.Encoding,
+    arena: Allocator,
+    edits: *ArrayList(TextEdit),
+    seen_starts: *AutoHashMapUnmanaged(usize, void),
+    offset_encoding: Encoding,
 ) OOM!void {
     if (std.mem.eql(u8, node.kind(), "rule_alias") and
         std.mem.eql(u8, sliceForNode(source, node), alias_name))
     {
-        try appendRenameEdit(source, node, new_name, arena, edits, seen_starts, offset_encoding);
+        try appendRenameEdit(
+            source,
+            node,
+            new_name,
+            arena,
+            edits,
+            seen_starts,
+            offset_encoding,
+        );
     }
 
     const child_count = node.namedChildCount();
@@ -1726,12 +2130,12 @@ fn collectAliasRenameEdits(
 
 fn appendRenameEdit(
     source: []const u8,
-    node: ts.Node,
+    node: Node,
     new_name: []const u8,
-    arena: std.mem.Allocator,
-    edits: *std.ArrayList(types.TextEdit),
-    seen_starts: *std.AutoHashMapUnmanaged(usize, void),
-    offset_encoding: lsp.offsets.Encoding,
+    arena: Allocator,
+    edits: *ArrayList(TextEdit),
+    seen_starts: *AutoHashMapUnmanaged(usize, void),
+    offset_encoding: Encoding,
 ) OOM!void {
     const start = node.startByte();
     const gop = try seen_starts.getOrPut(arena, start);
@@ -1746,9 +2150,9 @@ fn appendRenameEdit(
 fn collectAliasCodeBlockRanges(
     source: []const u8,
     scope: *const AliasRenameScope,
-    arena: std.mem.Allocator,
-    ranges: *std.ArrayList(ts.Range),
-    seen_starts: *std.AutoHashMapUnmanaged(usize, void),
+    arena: Allocator,
+    ranges: *ArrayList(TsRange),
+    seen_starts: *AutoHashMapUnmanaged(usize, void),
 ) OOM!void {
     for (scope.rules.items) |rule| {
         if (zigCodeRangeInNode(rule)) |range| {
@@ -1766,10 +2170,10 @@ fn collectAliasCodeBlockRanges(
 }
 
 fn appendCodeRange(
-    arena: std.mem.Allocator,
-    ranges: *std.ArrayList(ts.Range),
-    seen_starts: *std.AutoHashMapUnmanaged(usize, void),
-    range: ts.Range,
+    arena: Allocator,
+    ranges: *ArrayList(TsRange),
+    seen_starts: *AutoHashMapUnmanaged(usize, void),
+    range: TsRange,
 ) OOM!void {
     const gop = try seen_starts.getOrPut(arena, range.start_byte);
     if (gop.found_existing) return;
@@ -1778,9 +2182,9 @@ fn appendCodeRange(
 
 fn collectRulesForAction(
     source: []const u8,
-    root: ts.Node,
+    root: Node,
     action_name: []const u8,
-    allocator: std.mem.Allocator,
+    allocator: Allocator,
     scope: *AliasRenameScope,
 ) OOM!void {
     const child_count = root.namedChildCount();
@@ -1794,10 +2198,10 @@ fn collectRulesForAction(
 }
 
 fn collectImplDirectivesForAction(
-    root: ts.Node,
+    root: Node,
     source: []const u8,
     action_name: []const u8,
-    allocator: std.mem.Allocator,
+    allocator: Allocator,
     scope: *AliasRenameScope,
 ) OOM!void {
     const child_count = root.namedChildCount();
@@ -1813,9 +2217,9 @@ fn collectImplDirectivesForAction(
 }
 
 fn collectDittoRunAliases(
-    allocator: std.mem.Allocator,
+    allocator: Allocator,
     source: []const u8,
-    master_rule: ts.Node,
+    master_rule: Node,
     scope: *AliasRenameScope,
 ) OOM!void {
     try scope.addRule(allocator, master_rule);
@@ -1834,9 +2238,9 @@ fn collectDittoRunAliases(
 }
 
 fn collectDittoRunsForAction(
-    allocator: std.mem.Allocator,
+    allocator: Allocator,
     source: []const u8,
-    root: ts.Node,
+    root: Node,
     action_name: []const u8,
     scope: *AliasRenameScope,
 ) OOM!void {
@@ -1852,9 +2256,9 @@ fn collectDittoRunsForAction(
 }
 
 fn collectActionNamesInNode(
-    node: ts.Node,
+    node: Node,
     source: []const u8,
-    allocator: std.mem.Allocator,
+    allocator: Allocator,
     scope: *AliasRenameScope,
 ) OOM!void {
     if (std.mem.eql(u8, node.kind(), "named_action")) {
@@ -1870,7 +2274,7 @@ fn collectActionNamesInNode(
     }
 }
 
-fn ruleContainsActionName(node: ts.Node, source: []const u8, action_name: []const u8) bool {
+fn ruleContainsActionName(node: Node, source: []const u8, action_name: []const u8) bool {
     if (std.mem.eql(u8, node.kind(), "named_action")) {
         if (actionNameForNamedAction(source, node)) |candidate| {
             return std.mem.eql(u8, candidate, action_name);
@@ -1880,17 +2284,22 @@ fn ruleContainsActionName(node: ts.Node, source: []const u8, action_name: []cons
     const child_count = node.namedChildCount();
     var index: u32 = 0;
     while (index < child_count) : (index += 1) {
-        if (ruleContainsActionName(node.namedChild(index).?, source, action_name)) return true;
+        if (ruleContainsActionName(
+            node.namedChild(index).?,
+            source,
+            action_name,
+        )) return true;
     }
     return false;
 }
 
-fn implActionNameInDirective(source: []const u8, node: ts.Node) ?[]const u8 {
+fn implActionNameInDirective(source: []const u8, node: Node) ?[]const u8 {
     if (!hasDirectChildOfKind(node, "impl_name")) return null;
     const action = firstNamedChildOfKind(node, "named_action") orelse return null;
     return actionNameForNamedAction(source, action);
 }
 
+/// Paired source and generated-code location markers.
 const MagicCommentPair = struct {
     lhs_alias: []const u8,
     rhs_alias: []const u8,
@@ -1900,8 +2309,8 @@ fn collectMagicCommentPairs(
     source: []const u8,
     scope: *const AliasRenameScope,
     alias_name: []const u8,
-    allocator: std.mem.Allocator,
-    pairs: *std.ArrayList(MagicCommentPair),
+    allocator: Allocator,
+    pairs: *ArrayList(MagicCommentPair),
 ) OOM!void {
     for (scope.rules.items) |rule| {
         if (std.mem.eql(u8, rule.kind(), "grammar_rule")) {
@@ -1928,7 +2337,7 @@ fn collectMagicCommentPairs(
 
 fn magicCommentPairFromGrammarRule(
     source: []const u8,
-    rule: ts.Node,
+    rule: Node,
     alias_name: []const u8,
 ) ?MagicCommentPair {
     const lhs_alias = lhsAliasForRule(rule);
@@ -1951,7 +2360,7 @@ fn magicCommentPairFromGrammarRule(
 
 fn magicCommentPairFromNamedAction(
     source: []const u8,
-    action: ts.Node,
+    action: Node,
     alias_name: []const u8,
 ) ?MagicCommentPair {
     const lhs_alias = actionAliasNodeAt(action, 0) orelse return null;
@@ -1968,8 +2377,8 @@ fn magicCommentPairFromNamedAction(
 }
 
 fn appendMagicCommentPair(
-    allocator: std.mem.Allocator,
-    pairs: *std.ArrayList(MagicCommentPair),
+    allocator: Allocator,
+    pairs: *ArrayList(MagicCommentPair),
     pair: MagicCommentPair,
 ) OOM!void {
     for (pairs.items) |item| {
@@ -1982,17 +2391,17 @@ fn appendMagicCommentPair(
     try pairs.append(allocator, pair);
 }
 
-fn lhsAliasForRule(rule: ts.Node) ?ts.Node {
+fn lhsAliasForRule(rule: Node) ?Node {
     const lhs = firstNamedChildOfKind(rule, "lhs") orelse return null;
     return firstNamedChildOfKind(lhs, "rule_alias");
 }
 
-fn firstRhsAliasForRule(rule: ts.Node) ?ts.Node {
+fn firstRhsAliasForRule(rule: Node) ?Node {
     const rhs = firstNamedChildOfKind(rule, "rhs") orelse return null;
     return firstNamedChildOfKind(rhs, "rule_alias");
 }
 
-fn actionAliasNodeAt(action: ts.Node, alias_index: usize) ?ts.Node {
+fn actionAliasNodeAt(action: Node, alias_index: usize) ?Node {
     var found: usize = 0;
     const child_count = action.namedChildCount();
     var index: u32 = 0;
@@ -2005,17 +2414,17 @@ fn actionAliasNodeAt(action: ts.Node, alias_index: usize) ?ts.Node {
     return null;
 }
 
-fn isFirstActionAlias(action: ts.Node, alias_node: ts.Node) bool {
+fn isFirstActionAlias(action: Node, alias_node: Node) bool {
     const first_alias = actionAliasNodeAt(action, 0) orelse return false;
     return sameNode(first_alias, alias_node);
 }
 
-fn isLhsAlias(rule: ts.Node, alias_node: ts.Node) bool {
+fn isLhsAlias(rule: Node, alias_node: Node) bool {
     const lhs_alias = lhsAliasForRule(rule) orelse return false;
     return sameNode(lhs_alias, alias_node);
 }
 
-fn masterRuleForDittoRun(rule: ts.Node) ?ts.Node {
+fn masterRuleForDittoRun(rule: Node) ?Node {
     const kind = rule.kind();
     if (std.mem.eql(u8, kind, "grammar_rule")) return rule;
     if (!std.mem.eql(u8, kind, "ditto_rule")) return null;
@@ -2028,7 +2437,7 @@ fn masterRuleForDittoRun(rule: ts.Node) ?ts.Node {
     return null;
 }
 
-fn sameNode(a: ts.Node, b: ts.Node) bool {
+fn sameNode(a: Node, b: Node) bool {
     return a.startByte() == b.startByte() and a.endByte() == b.endByte();
 }
 
@@ -2039,12 +2448,12 @@ fn containsSlice(haystack: []const []const u8, needle: []const u8) bool {
     return false;
 }
 
-fn actionNameForNamedAction(source: []const u8, node: ts.Node) ?[]const u8 {
+fn actionNameForNamedAction(source: []const u8, node: Node) ?[]const u8 {
     const action_name = firstNamedChildOfKind(node, "action_name") orelse return null;
     return sliceForNode(source, action_name);
 }
 
-fn containingRule(node: ts.Node) ?ts.Node {
+fn containingRule(node: Node) ?Node {
     var cursor = node;
     while (true) {
         if (isRuleNode(cursor)) return cursor;
@@ -2052,7 +2461,7 @@ fn containingRule(node: ts.Node) ?ts.Node {
     }
 }
 
-fn ancestorOfKind(node: ts.Node, kind: []const u8) ?ts.Node {
+fn ancestorOfKind(node: Node, kind: []const u8) ?Node {
     var cursor = node.parent() orelse return null;
     while (true) {
         if (std.mem.eql(u8, cursor.kind(), kind)) return cursor;
@@ -2060,18 +2469,18 @@ fn ancestorOfKind(node: ts.Node, kind: []const u8) ?ts.Node {
     }
 }
 
-fn isRuleNode(node: ts.Node) bool {
+fn isRuleNode(node: Node) bool {
     const kind = node.kind();
     return std.mem.eql(u8, kind, "grammar_rule") or std.mem.eql(u8, kind, "ditto_rule");
 }
 
-fn zigCodeRangeInNode(node: ts.Node) ?ts.Range {
+fn zigCodeRangeInNode(node: Node) ?TsRange {
     const code_block = firstNamedChildOfKind(node, "code_block") orelse return null;
     const zig_code = firstNamedChildOfKind(code_block, "zig_code") orelse return null;
     return zig_code.range();
 }
 
-fn hasDirectChildOfKind(node: ts.Node, kind: []const u8) bool {
+fn hasDirectChildOfKind(node: Node, kind: []const u8) bool {
     const child_count = node.namedChildCount();
     var index: u32 = 0;
     while (index < child_count) : (index += 1) {
@@ -2081,7 +2490,7 @@ fn hasDirectChildOfKind(node: ts.Node, kind: []const u8) bool {
     return false;
 }
 
-fn firstNamedChildOfKind(node: ts.Node, kind: []const u8) ?ts.Node {
+fn firstNamedChildOfKind(node: Node, kind: []const u8) ?Node {
     const child_count = node.namedChildCount();
     var index: u32 = 0;
     while (index < child_count) : (index += 1) {
@@ -2091,14 +2500,17 @@ fn firstNamedChildOfKind(node: ts.Node, kind: []const u8) ?ts.Node {
     return null;
 }
 
-fn directiveNameAtIndex(source: []const u8, node: ts.Node, index: usize) ?[]const u8 {
+fn directiveNameAtIndex(source: []const u8, node: Node, index: usize) ?[]const u8 {
     const directive = nodeOrAncestorOfKind(node, "directive") orelse return null;
     const name_node = directiveNameChild(directive) orelse return null;
-    if (!rangeContainsIndex(directiveNameByteRange(source, name_node), index)) return null;
+    if (!rangeContainsIndex(
+        directiveNameByteRange(source, name_node),
+        index,
+    )) return null;
     return sliceForNode(source, name_node);
 }
 
-fn directiveNameChild(directive: ts.Node) ?ts.Node {
+fn directiveNameChild(directive: Node) ?Node {
     const child_count = directive.namedChildCount();
     var index: u32 = 0;
     while (index < child_count) : (index += 1) {
@@ -2108,7 +2520,7 @@ fn directiveNameChild(directive: ts.Node) ?ts.Node {
     return null;
 }
 
-fn directiveNameRange(source: []const u8, node: ts.Node, offset_encoding: lsp.offsets.Encoding) types.Range {
+fn directiveNameRange(source: []const u8, node: Node, offset_encoding: Encoding) Range {
     const range = directiveNameByteRange(source, node);
     return lsp.offsets.locToRange(source, .{
         .start = range.start,
@@ -2116,7 +2528,10 @@ fn directiveNameRange(source: []const u8, node: ts.Node, offset_encoding: lsp.of
     }, offset_encoding);
 }
 
-fn directiveNameByteRange(source: []const u8, node: ts.Node) struct { start: usize, end: usize } {
+fn directiveNameByteRange(
+    source: []const u8,
+    node: Node,
+) struct { start: usize, end: usize } {
     var start: usize = node.startByte();
     if (start > 0 and source[start - 1] == '%') start -= 1;
     return .{
@@ -2125,7 +2540,7 @@ fn directiveNameByteRange(source: []const u8, node: ts.Node) struct { start: usi
     };
 }
 
-fn nodeOrAncestorOfKind(node: ts.Node, kind: []const u8) ?ts.Node {
+fn nodeOrAncestorOfKind(node: Node, kind: []const u8) ?Node {
     var cursor = node;
     while (true) {
         if (std.mem.eql(u8, cursor.kind(), kind)) return cursor;
@@ -2133,7 +2548,7 @@ fn nodeOrAncestorOfKind(node: ts.Node, kind: []const u8) ?ts.Node {
     }
 }
 
-fn nodeContainsIndex(node: ts.Node, index: usize) bool {
+fn nodeContainsIndex(node: Node, index: usize) bool {
     const start: usize = node.startByte();
     const end: usize = node.endByte();
     return start <= index and index < end;
@@ -2143,7 +2558,11 @@ fn rangeContainsIndex(range: anytype, index: usize) bool {
     return range.start <= index and index < range.end;
 }
 
-fn isBetterMatch(candidate: SemanticSymbol, current: SemanticSymbol, source_index: usize) bool {
+fn isBetterMatch(
+    candidate: SemanticSymbol,
+    current: SemanticSymbol,
+    source_index: usize,
+) bool {
     const candidate_hits_name = nodeContainsIndex(candidate.name_node, source_index);
     const current_hits_name = nodeContainsIndex(current.name_node, source_index);
     if (candidate_hits_name != current_hits_name) return candidate_hits_name;
@@ -2152,12 +2571,18 @@ fn isBetterMatch(candidate: SemanticSymbol, current: SemanticSymbol, source_inde
     const current_len = current.name_node.endByte() - current.name_node.startByte();
     if (candidate_len != current_len) return candidate_len < current_len;
 
-    const candidate_span = candidate.semantic_node.endByte() - candidate.semantic_node.startByte();
-    const current_span = current.semantic_node.endByte() - current.semantic_node.startByte();
+    const candidate_span =
+        candidate.semantic_node.endByte() - candidate.semantic_node.startByte();
+    const current_span =
+        current.semantic_node.endByte() - current.semantic_node.startByte();
     return candidate_span < current_span;
 }
 
-fn isBetterRenameMatch(candidate: RenameSymbol, current: RenameSymbol, source_index: usize) bool {
+fn isBetterRenameMatch(
+    candidate: RenameSymbol,
+    current: RenameSymbol,
+    source_index: usize,
+) bool {
     const candidate_hits_name = nodeContainsIndex(candidate.name_node, source_index);
     const current_hits_name = nodeContainsIndex(current.name_node, source_index);
     if (candidate_hits_name != current_hits_name) return candidate_hits_name;
@@ -2167,7 +2592,7 @@ fn isBetterRenameMatch(candidate: RenameSymbol, current: RenameSymbol, source_in
     return candidate_len < current_len;
 }
 
-fn containsUnsupportedCode(node: ts.Node) bool {
+fn containsUnsupportedCode(node: Node) bool {
     var cursor = node;
     while (true) {
         const kind = cursor.kind();
@@ -2178,16 +2603,17 @@ fn containsUnsupportedCode(node: ts.Node) bool {
     }
 }
 
-fn sliceForNode(source: []const u8, node: ts.Node) []const u8 {
+fn sliceForNode(source: []const u8, node: Node) []const u8 {
     return source[node.startByte()..node.endByte()];
 }
 
 fn normalizeSymbolName(symbol_name: []const u8) []const u8 {
-    const open_paren = std.mem.indexOfScalar(u8, symbol_name, '(') orelse return symbol_name;
+    const open_paren = std.mem.indexOfScalar(u8, symbol_name, '(') orelse
+        return symbol_name;
     return std.mem.trimEnd(u8, symbol_name[0..open_paren], " \t");
 }
 
-fn renameRangeFromNode(source: []const u8, node: ts.Node, offset_encoding: lsp.offsets.Encoding) types.Range {
+fn renameRangeFromNode(source: []const u8, node: Node, offset_encoding: Encoding) Range {
     const slice = sliceForNode(source, node);
     const open_paren = std.mem.indexOfScalar(u8, slice, '(') orelse {
         return rangeFromNode(source, node, offset_encoding);
@@ -2199,7 +2625,7 @@ fn renameRangeFromNode(source: []const u8, node: ts.Node, offset_encoding: lsp.o
     }, offset_encoding);
 }
 
-fn tsPointFromIndex(source: []const u8, index: usize) ts.Point {
+fn tsPointFromIndex(source: []const u8, index: usize) Point {
     const position = lsp.offsets.indexToPosition(source, index, .@"utf-8");
     return .{
         .row = position.line,
@@ -2207,20 +2633,21 @@ fn tsPointFromIndex(source: []const u8, index: usize) ts.Point {
     };
 }
 
-fn rangeFromNode(source: []const u8, node: ts.Node, offset_encoding: lsp.offsets.Encoding) types.Range {
+fn rangeFromNode(source: []const u8, node: Node, offset_encoding: Encoding) Range {
     return lsp.offsets.locToRange(source, .{
         .start = node.startByte(),
         .end = node.endByte(),
     }, offset_encoding);
 }
 
-fn zitronLanguage() *const ts.Language {
-    return ts.Language.fromRaw(zitron_grammar.language());
+fn zitronLanguage() *const Language {
+    return Language.fromRaw(zitron_grammar.language());
 }
 
+/// Test source with an owned tree and document.
 const ParsedDocument = struct {
     summary: ParseSummary,
-    tree: *ts.Tree,
+    tree: *Tree,
 };
 
 //| Tests
@@ -2234,20 +2661,31 @@ fn byteIndexOf(haystack: []const u8, needle: []const u8) error{NeedleNotFound}!u
     return std.mem.indexOf(u8, haystack, needle) orelse error.NeedleNotFound;
 }
 
-fn positionOfText(haystack: []const u8, needle: []const u8) error{NeedleNotFound}!types.Position {
+fn positionOfText(
+    haystack: []const u8,
+    needle: []const u8,
+) error{NeedleNotFound}!Position {
     const index = try byteIndexOf(haystack, needle);
     return lsp.offsets.indexToPosition(haystack, index, .@"utf-8");
 }
 
 fn expectInlayHintAfter(
     source: []const u8,
-    hints: []const types.InlayHint,
+    hints: []const InlayHint,
     start_index: usize,
     alias_name: []const u8,
     label: []const u8,
 ) !void {
-    const alias_index = std.mem.indexOf(u8, source[start_index..], alias_name) orelse return error.NeedleNotFound;
-    const position = lsp.offsets.indexToPosition(source, start_index + alias_index + alias_name.len, .@"utf-8");
+    const alias_index = std.mem.indexOf(
+        u8,
+        source[start_index..],
+        alias_name,
+    ) orelse return error.NeedleNotFound;
+    const position = lsp.offsets.indexToPosition(
+        source,
+        start_index + alias_index + alias_name.len,
+        .@"utf-8",
+    );
     for (hints) |hint| {
         if (!std.meta.eql(hint.position, position)) continue;
         switch (hint.label) {
@@ -2262,20 +2700,28 @@ fn expectInlayHintAfter(
 
 fn expectNoInlayHintAfter(
     source: []const u8,
-    hints: []const types.InlayHint,
+    hints: []const InlayHint,
     start_index: usize,
     alias_name: []const u8,
 ) !void {
-    const alias_index = std.mem.indexOf(u8, source[start_index..], alias_name) orelse return error.NeedleNotFound;
-    const position = lsp.offsets.indexToPosition(source, start_index + alias_index + alias_name.len, .@"utf-8");
+    const alias_index = std.mem.indexOf(
+        u8,
+        source[start_index..],
+        alias_name,
+    ) orelse return error.NeedleNotFound;
+    const position = lsp.offsets.indexToPosition(
+        source,
+        start_index + alias_index + alias_name.len,
+        .@"utf-8",
+    );
     for (hints) |hint| {
         try expect(!std.meta.eql(hint.position, position));
     }
 }
 
-fn compileTagsQuery() ts.Query.Error!*ts.Query {
+fn compileTagsQuery() Query.Error!*Query {
     var error_offset: u32 = 0;
-    return ts.Query.create(zitronLanguage(), tags_query_source, &error_offset);
+    return Query.create(zitronLanguage(), tags_query_source, &error_offset);
 }
 
 test "init builds expected parse summary" {
@@ -2291,7 +2737,11 @@ test "updateIncremental preserves parse correctness" {
     var document = try Document.init(testing_allocator, 1, "rule ::= TOKEN.");
     defer document.deinit(testing_allocator);
 
-    const end_position = lsp.offsets.indexToPosition(document.source, document.source.len, .@"utf-8");
+    const end_position = lsp.offsets.indexToPosition(
+        document.source,
+        document.source.len,
+        .@"utf-8",
+    );
     try document.updateIncremental(
         testing_allocator,
         2,
@@ -2344,7 +2794,7 @@ test "updateIncremental applies multiple edits in notification order" {
     defer document.deinit(testing_allocator);
 
     const first_position = lsp.offsets.indexToPosition(document.source, 4, .@"utf-8");
-    const second_position: types.Position = .{ .line = 0, .character = 8 };
+    const second_position: Position = .{ .line = 0, .character = 8 };
     try document.updateIncremental(
         testing_allocator,
         2,
@@ -2377,7 +2827,11 @@ test "document keeps one parser across reparses" {
     defer document.deinit(testing_allocator);
 
     const parser = document.parser;
-    const insert_position = lsp.offsets.indexToPosition(document.source, document.source.len, .@"utf-8");
+    const insert_position = lsp.offsets.indexToPosition(
+        document.source,
+        document.source.len,
+        .@"utf-8",
+    );
     try document.updateIncremental(
         testing_allocator,
         2,
@@ -2412,18 +2866,26 @@ test "resolution and references work without server" {
     var document = try Document.init(testing_allocator, 1, sample);
     defer document.deinit(testing_allocator);
 
-    const resolution = document.resolveAtPosition(query, .@"utf-8", try positionOfText(sample, "calc ::= expr"));
+    const resolution = document.resolveAtPosition(
+        query,
+        .@"utf-8",
+        try positionOfText(sample, "calc ::= expr"),
+    );
     switch (resolution) {
         .symbol => |symbol| try expectEqual(SemanticKind.rule_definition, symbol.kind),
         else => return error.UnexpectedResolution,
     }
 
-    const symbol = switch (document.resolveAtPosition(query, .@"utf-8", try positionOfText(sample, "expr(B)"))) {
+    const symbol = switch (document.resolveAtPosition(
+        query,
+        .@"utf-8",
+        try positionOfText(sample, "expr(B)"),
+    )) {
         .symbol => |resolved| resolved,
         else => return error.UnexpectedResolution,
     };
 
-    var arena = std.heap.ArenaAllocator.init(testing_allocator);
+    var arena = ArenaAllocator.init(testing_allocator);
     defer arena.deinit();
 
     const references = (try document.findReferences(
@@ -2439,7 +2901,7 @@ test "resolution and references work without server" {
 
 test "token enum name defaults and follows token_enum" {
     var query_error_offset: u32 = 0;
-    const token_enum_query = try ts.Query.create(
+    const token_enum_query = try Query.create(
         zitronLanguage(),
         "(directive (directive_name) @directive (identifier) @name)",
         &query_error_offset,
@@ -2448,7 +2910,13 @@ test "token enum name defaults and follows token_enum" {
 
     var default_document = try Document.init(testing_allocator, 1, "start ::= FOO.");
     defer default_document.deinit(testing_allocator);
-    try expectEqualStrings("TokenKind", try default_document.tokenEnumName(testing_allocator, token_enum_query));
+    try expectEqualStrings(
+        "TokenKind",
+        try default_document.tokenEnumName(
+            testing_allocator,
+            token_enum_query,
+        ),
+    );
 
     var custom_document = try Document.init(
         testing_allocator,
@@ -2456,7 +2924,13 @@ test "token enum name defaults and follows token_enum" {
         "%token_enum MySpecialEnumType\nstart ::= FOO.",
     );
     defer custom_document.deinit(testing_allocator);
-    try expectEqualStrings("MySpecialEnumType", try custom_document.tokenEnumName(testing_allocator, token_enum_query));
+    try expectEqualStrings(
+        "MySpecialEnumType",
+        try custom_document.tokenEnumName(
+            testing_allocator,
+            token_enum_query,
+        ),
+    );
 
     const name_start = "%token_enum ".len;
     const name_end = name_start + "MySpecialEnumType".len;
@@ -2465,16 +2939,36 @@ test "token enum name defaults and follows token_enum" {
         2,
         &.{.{ .text_document_content_change_partial = .{
             .range = .{
-                .start = lsp.offsets.indexToPosition(custom_document.source, name_start, .@"utf-8"),
-                .end = lsp.offsets.indexToPosition(custom_document.source, name_end, .@"utf-8"),
+                .start = lsp.offsets.indexToPosition(
+                    custom_document.source,
+                    name_start,
+                    .@"utf-8",
+                ),
+                .end = lsp.offsets.indexToPosition(
+                    custom_document.source,
+                    name_end,
+                    .@"utf-8",
+                ),
             },
             .rangeLength = "MySpecialEnumType".len,
             .text = "RenamedEnumType",
         } }},
         .@"utf-8",
     );
-    try expectEqualStrings("MySpecialEnumType", try custom_document.tokenEnumName(testing_allocator, token_enum_query));
-    try expectEqualStrings("RenamedEnumType", try custom_document.refreshTokenEnumName(testing_allocator, token_enum_query));
+    try expectEqualStrings(
+        "MySpecialEnumType",
+        try custom_document.tokenEnumName(
+            testing_allocator,
+            token_enum_query,
+        ),
+    );
+    try expectEqualStrings(
+        "RenamedEnumType",
+        try custom_document.refreshTokenEnumName(
+            testing_allocator,
+            token_enum_query,
+        ),
+    );
 }
 
 test "documentSymbols returns local definitions and named action implementations" {
@@ -2489,26 +2983,26 @@ test "documentSymbols returns local definitions and named action implementations
     var document = try Document.init(testing_allocator, 1, sample);
     defer document.deinit(testing_allocator);
 
-    var arena = std.heap.ArenaAllocator.init(testing_allocator);
+    var arena = ArenaAllocator.init(testing_allocator);
     defer arena.deinit();
 
     const symbols = try document.documentSymbols(query, arena.allocator(), .@"utf-8");
     try expectEqual(@as(usize, 4), symbols.len);
 
     try expectEqualStrings("calc", symbols[0].name);
-    try expectEqual(types.SymbolKind.Class, symbols[0].kind);
+    try expectEqual(SymbolKind.Class, symbols[0].kind);
     try expectEqualStrings("rule", symbols[0].detail.?);
     try expectEqual(@as(u32, 0), symbols[0].selectionRange.start.line);
     try expectEqual(@as(u32, 0), symbols[0].selectionRange.start.character);
 
     try expectEqualStrings("@on_calc", symbols[1].name);
-    try expectEqual(types.SymbolKind.Interface, symbols[1].kind);
+    try expectEqual(SymbolKind.Interface, symbols[1].kind);
 
     try expectEqualStrings("expr", symbols[2].name);
-    try expectEqual(types.SymbolKind.Class, symbols[2].kind);
+    try expectEqual(SymbolKind.Class, symbols[2].kind);
 
     try expectEqualStrings("@on_calc", symbols[3].name);
-    try expectEqual(types.SymbolKind.Function, symbols[3].kind);
+    try expectEqual(SymbolKind.Function, symbols[3].kind);
 }
 
 test "classifies zig code positions for middleware routing" {
@@ -2522,9 +3016,24 @@ test "classifies zig code positions for middleware routing" {
     var document = try Document.init(testing_allocator, 1, sample);
     defer document.deinit(testing_allocator);
 
-    try expect(document.containsZigCodeAtPosition(.@"utf-8", try positionOfText(sample, "answer")));
-    try expect(document.containsZigCodeAtPosition(.@"utf-8", try positionOfText(sample, "parser_name")));
-    try expect(!document.containsZigCodeAtPosition(.@"utf-8", try positionOfText(sample, "calc ::= expr")));
+    try expect(
+        document.containsZigCodeAtPosition(
+            .@"utf-8",
+            try positionOfText(sample, "answer"),
+        ),
+    );
+    try expect(
+        document.containsZigCodeAtPosition(
+            .@"utf-8",
+            try positionOfText(sample, "parser_name"),
+        ),
+    );
+    try expect(
+        !document.containsZigCodeAtPosition(
+            .@"utf-8",
+            try positionOfText(sample, "calc ::= expr"),
+        ),
+    );
 }
 
 test "inlay hints type grammar aliases from type directives" {
@@ -2540,7 +3049,7 @@ test "inlay hints type grammar aliases from type directives" {
     var document = try Document.init(testing_allocator, 1, sample);
     defer document.deinit(testing_allocator);
 
-    var arena_state = std.heap.ArenaAllocator.init(testing_allocator);
+    var arena_state = ArenaAllocator.init(testing_allocator);
     defer arena_state.deinit();
 
     const hints = try document.inlayHints(arena_state.allocator(), .{
@@ -2564,7 +3073,7 @@ test "inlay hints use the implicit void default type" {
     var document = try Document.init(testing_allocator, 1, sample);
     defer document.deinit(testing_allocator);
 
-    var arena_state = std.heap.ArenaAllocator.init(testing_allocator);
+    var arena_state = ArenaAllocator.init(testing_allocator);
     defer arena_state.deinit();
 
     const hints = try document.inlayHints(arena_state.allocator(), .{
@@ -2588,7 +3097,7 @@ test "inlay hints type named action and impl aliases by name and position" {
     var document = try Document.init(testing_allocator, 1, sample);
     defer document.deinit(testing_allocator);
 
-    var arena_state = std.heap.ArenaAllocator.init(testing_allocator);
+    var arena_state = ArenaAllocator.init(testing_allocator);
     defer arena_state.deinit();
 
     const hints = try document.inlayHints(arena_state.allocator(), .{
@@ -2627,7 +3136,7 @@ test "inlay hints filter by request range" {
     var document = try Document.init(testing_allocator, 1, sample);
     defer document.deinit(testing_allocator);
 
-    var arena_state = std.heap.ArenaAllocator.init(testing_allocator);
+    var arena_state = ArenaAllocator.init(testing_allocator);
     defer arena_state.deinit();
 
     const hints = try document.inlayHints(arena_state.allocator(), .{
@@ -2653,7 +3162,11 @@ test "resolution chooses discard rule reference instead of leftmost rule" {
     var document = try Document.init(testing_allocator, 1, sample);
     defer document.deinit(testing_allocator);
 
-    const resolution = document.resolveAtPosition(query, .@"utf-8", try positionOfText(sample, "discard"));
+    const resolution = document.resolveAtPosition(
+        query,
+        .@"utf-8",
+        try positionOfText(sample, "discard"),
+    );
     switch (resolution) {
         .symbol => |symbol| {
             try expectEqual(SemanticKind.rule_reference, symbol.kind);
@@ -2675,7 +3188,11 @@ test "resolution chooses discard after terminal instead of neighbors" {
     var document = try Document.init(testing_allocator, 1, sample);
     defer document.deinit(testing_allocator);
 
-    const resolution = document.resolveAtPosition(query, .@"utf-8", try positionOfText(sample, "discard"));
+    const resolution = document.resolveAtPosition(
+        query,
+        .@"utf-8",
+        try positionOfText(sample, "discard"),
+    );
     switch (resolution) {
         .symbol => |symbol| {
             try expectEqual(SemanticKind.rule_reference, symbol.kind);
@@ -2693,3 +3210,31 @@ const types = lsp.types.flat;
 const ts = @import("tree-sitter");
 const tags_query_source = @embedFile("zitron-tags-query");
 const zitron_grammar = @import("tree_sitter_zitron");
+
+const Tree = ts.Tree;
+const Parser = ts.Parser;
+const Query = ts.Query;
+const Node = ts.Node;
+const Allocator = std.mem.Allocator;
+const TextDocumentContentChangeEvent = types.TextDocumentContentChangeEvent;
+const Encoding = lsp.offsets.Encoding;
+const Position = types.Position;
+const QueryCursor = ts.QueryCursor;
+const Hover = types.Hover;
+const ArrayList = std.ArrayList;
+const Range = types.Range;
+const InlayHint = types.InlayHint;
+const TextEdit = types.TextEdit;
+const AutoHashMapUnmanaged = std.AutoHashMapUnmanaged;
+const TsRange = ts.Range;
+const ResultType = lsp.ResultType;
+const Location = types.Location;
+const DocumentHighlight = types.DocumentHighlight;
+const DocumentSymbol = types.DocumentSymbol;
+const SymbolKind = types.SymbolKind;
+const Loc = lsp.offsets.Loc;
+const Tokenizer = std.zig.Tokenizer;
+const StringHashMapUnmanaged = std.StringHashMapUnmanaged;
+const Point = ts.Point;
+const Language = ts.Language;
+const ArenaAllocator = std.heap.ArenaAllocator;

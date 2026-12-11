@@ -3,6 +3,7 @@
 const log_file_name = "zitron-ls.log";
 const app_dir_name = "zitron-ls";
 
+/// Runtime configuration options.
 pub const Options = struct {
     pub const init: Options = .{
         .log_file_path = null,
@@ -11,16 +12,18 @@ pub const Options = struct {
     };
 
     log_file_path: ?[]const u8,
-    log_level: ?std.log.Level,
+    log_level: ?Level,
     enable_stderr_logs: bool,
 };
 
+/// Owned logging resources and process context.
 pub const State = struct {
     io: std.Io,
     path: ?[]const u8,
-    level: std.log.Level,
+    level: Level,
 
-    pub fn deinit(state: *State, allocator: std.mem.Allocator) void {
+    /// Release resources owned by this value.
+    pub fn deinit(state: *State, allocator: Allocator) void {
         if (log_file) |file| {
             file.close(state.io);
             log_file = null;
@@ -31,14 +34,15 @@ pub const State = struct {
 };
 
 var log_file: ?std.Io.File = null;
-var runtime_log_level: std.log.Level = if (builtin.mode == .debug) .debug else .info;
+var runtime_log_level: Level = if (builtin.mode == .debug) .debug else .info;
 var log_stderr: bool = true;
 var log_mutex: std.Io.Mutex = .init;
 
+/// Initialize the state and its required resources.
 pub fn init(
     io: std.Io,
-    allocator: std.mem.Allocator,
-    environ_map: std.process.Environ.Map,
+    allocator: Allocator,
+    environ_map: Environ.Map,
     options: Options,
 ) error{ Canceled, OutOfMemory }!State {
     const created = try createLogFile(io, allocator, environ_map, options.log_file_path);
@@ -53,8 +57,9 @@ pub fn init(
     };
 }
 
+/// Write a formatted log entry to the configured destinations.
 pub fn logFn(
-    comptime level: std.log.Level,
+    comptime level: Level,
     comptime scope: @EnumLiteral(),
     comptime format: []const u8,
     args: anytype,
@@ -62,7 +67,7 @@ pub fn logFn(
     if (@backingInt(level) > @backingInt(runtime_log_level)) return;
     if (!log_stderr and log_file == null) return;
 
-    const io = std.Options.debug_io;
+    const io = StdOptions.debug_io;
     const prev = io.swapCancelProtection(.blocked);
     defer _ = io.swapCancelProtection(prev);
     log_mutex.lockUncancelable(io);
@@ -71,7 +76,13 @@ pub fn logFn(
     var buffer: [4096]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&buffer);
     const no_space_left = blk: {
-        writer.print("{s:<5} ({s}): ", .{ levelText(level), @tagName(scope) }) catch break :blk true;
+        writer.print(
+            "{s:<5} ({s}): ",
+            .{
+                levelText(level),
+                @tagName(scope),
+            },
+        ) catch break :blk true;
         writer.print(format, args) catch break :blk true;
         writer.writeByte('\n') catch break :blk true;
         break :blk false;
@@ -101,13 +112,14 @@ pub fn logFn(
     }
 }
 
+/// Log the panic and terminate through the standard panic handler.
 pub fn panic(msg: []const u8, first_trace_addr: ?usize) noreturn {
     recordPanic(msg, first_trace_addr);
     std.debug.defaultPanic(msg, first_trace_addr);
 }
 
 fn recordPanic(msg: []const u8, first_trace_addr: ?usize) void {
-    const io = std.Options.debug_io;
+    const io = StdOptions.debug_io;
     const prev = io.swapCancelProtection(.blocked);
     defer _ = io.swapCancelProtection(prev);
 
@@ -159,26 +171,52 @@ fn writePanicReport(
     }, terminal);
 }
 
-fn writePanicRecord(writer: *std.Io.Writer, msg: []const u8, first_trace_addr: ?usize) std.Io.Writer.Error!void {
+fn writePanicRecord(
+    writer: *std.Io.Writer,
+    msg: []const u8,
+    first_trace_addr: ?usize,
+) std.Io.Writer.Error!void {
     try writer.print("panic (panic): {s}", .{msg});
     if (first_trace_addr) |addr| try writer.print(" at 0x{x}", .{addr});
     try writer.writeByte('\n');
 }
 
-pub fn parseLevel(name: []const u8) ?std.log.Level {
-    return std.meta.stringToEnum(std.log.Level, name);
+/// Parse a textual log level.
+pub fn parseLevel(name: []const u8) ?Level {
+    return std.meta.stringToEnum(Level, name);
 }
 
-pub fn defaultLogFilePath(allocator: std.mem.Allocator, environ_map: std.process.Environ.Map) OOM!?[]const u8 {
+/// Allocate the default path for the runtime log.
+pub fn defaultLogFilePath(
+    allocator: Allocator,
+    environ_map: Environ.Map,
+) OOM!?[]const u8 {
     if (builtin.os.tag == .wasi) return null;
 
     const cache_dir = environ_map.get("XDG_CACHE_HOME") orelse switch (builtin.os.tag) {
         .macos => if (environ_map.get("HOME")) |home|
-            return try std.fs.path.join(allocator, &.{ home, "Library", "Caches", app_dir_name, log_file_name })
+            return try std.fs.path.join(
+                allocator,
+                &.{
+                    home,
+                    "Library",
+                    "Caches",
+                    app_dir_name,
+                    log_file_name,
+                },
+            )
         else
             return null,
         else => if (environ_map.get("HOME")) |home|
-            return try std.fs.path.join(allocator, &.{ home, ".cache", app_dir_name, log_file_name })
+            return try std.fs.path.join(
+                allocator,
+                &.{
+                    home,
+                    ".cache",
+                    app_dir_name,
+                    log_file_name,
+                },
+            )
         else
             return null,
     };
@@ -187,8 +225,8 @@ pub fn defaultLogFilePath(allocator: std.mem.Allocator, environ_map: std.process
 
 fn createLogFile(
     io: std.Io,
-    allocator: std.mem.Allocator,
-    environ_map: std.process.Environ.Map,
+    allocator: Allocator,
+    environ_map: Environ.Map,
     override_log_file_path: ?[]const u8,
 ) error{ Canceled, OutOfMemory }!?struct {
     file: std.Io.File,
@@ -207,7 +245,11 @@ fn createLogFile(
         };
     }
 
-    const file = std.Io.Dir.cwd().createFile(io, path, .{ .truncate = false }) catch |err| switch (err) {
+    const file = std.Io.Dir.cwd().createFile(
+        io,
+        path,
+        .{ .truncate = false },
+    ) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
         else => {
             allocator.free(path);
@@ -219,7 +261,7 @@ fn createLogFile(
     return .{ .file = file, .path = path };
 }
 
-fn levelText(comptime level: std.log.Level) []const u8 {
+fn levelText(comptime level: Level) []const u8 {
     return switch (level) {
         .err => "error",
         .warn => "warn",
@@ -233,7 +275,7 @@ const OOM = error{OutOfMemory};
 test "default log path uses macOS cache directory" {
     if (builtin.os.tag != .macos) return error.SkipZigTest;
 
-    var env = std.process.Environ.Map.init(testing_allocator);
+    var env = Environ.Map.init(testing_allocator);
     defer env.deinit();
     try env.put("HOME", "/Users/em");
 
@@ -244,7 +286,7 @@ test "default log path uses macOS cache directory" {
 }
 
 test "XDG_CACHE_HOME overrides default cache directory" {
-    var env = std.process.Environ.Map.init(testing_allocator);
+    var env = Environ.Map.init(testing_allocator);
     defer env.deinit();
     try env.put("HOME", "/Users/em");
     try env.put("XDG_CACHE_HOME", "/tmp/cache");
@@ -256,10 +298,10 @@ test "XDG_CACHE_HOME overrides default cache directory" {
 }
 
 test "log level names parse like ZLS flags" {
-    try expectEqual(std.log.Level.err, parseLevel("err").?);
-    try expectEqual(std.log.Level.warn, parseLevel("warn").?);
-    try expectEqual(std.log.Level.info, parseLevel("info").?);
-    try expectEqual(std.log.Level.debug, parseLevel("debug").?);
+    try expectEqual(Level.err, parseLevel("err").?);
+    try expectEqual(Level.warn, parseLevel("warn").?);
+    try expectEqual(Level.info, parseLevel("info").?);
+    try expectEqual(Level.debug, parseLevel("debug").?);
     try expect(parseLevel("trace") == null);
 }
 
@@ -278,3 +320,8 @@ const expect = std.testing.expect;
 const expectEqual = std.testing.expectEqual;
 const expectEqualStrings = std.testing.expectEqualStrings;
 const testing_allocator = std.testing.allocator;
+
+const Level = std.log.Level;
+const Allocator = std.mem.Allocator;
+const Environ = std.process.Environ;
+const StdOptions = std.Options;

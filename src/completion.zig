@@ -1,39 +1,46 @@
 //! Directive completion support for Zitron source files.
 
+/// Directive prefix and cursor position used for completion.
 const DirectiveContext = struct {
     prefix: []const u8,
-    replace_range: types.Range,
+    replace_range: Range,
 };
 
+/// Implementation alias prefix and its completion range.
 const ImplAliasContext = struct {
     action_name: []const u8,
     prefix: []const u8,
-    replace_range: types.Range,
+    replace_range: Range,
 };
 
+/// Rule action and aliases available for completion.
 const RuleActionAliasContext = struct {
     prefix: []const u8,
-    replace_range: types.Range,
+    replace_range: Range,
     action_start: usize,
     action_row: u32,
 };
 
+/// Grammar particle prefix at the completion position.
 const ParticleContext = struct {
     prefix: []const u8,
-    replace_range: types.Range,
+    replace_range: Range,
 };
 
+/// Action argument slot and its surrounding grammar context.
 const ActionArgumentContext = struct {
-    action_name: ts.Node,
+    action_name: Node,
     prefix: []const u8,
-    replace_range: types.Range,
+    replace_range: Range,
 };
 
+/// Kinds of arguments accepted by grammar actions.
 const ActionArgumentKind = enum {
     impl,
     rule_action,
 };
 
+/// Grammar particle categories used by completion.
 const ParticleKind = enum {
     nonterminal,
     token_class,
@@ -41,11 +48,13 @@ const ParticleKind = enum {
     multiterminal,
 };
 
+/// One grammar particle and its layout metadata.
 const Particle = struct {
     label: []const u8,
     kind: ParticleKind,
 };
 
+/// Action name and argument slot used for signature help.
 const ActionSignatureContext = struct {
     action_name: []const u8,
     kind: ActionArgumentKind,
@@ -87,23 +96,33 @@ const directives = [_][]const u8{
     "%token_class",
 };
 
+/// Return the active action signature and argument index.
 pub fn signatureHelp(
     allocator: Allocator,
     source: []const u8,
-    root: ts.Node,
-    position: types.Position,
-    encoding: lsp.offsets.Encoding,
-) OOM!?types.SignatureHelp {
-    const context = actionSignatureContext(source, root, position, encoding) orelse return null;
+    root: Node,
+    position: Position,
+    encoding: Encoding,
+) OOM!?SignatureHelp {
+    const context = actionSignatureContext(
+        source,
+        root,
+        position,
+        encoding,
+    ) orelse return null;
     const aliases = switch (context.kind) {
         .impl => try actionAliasesForName(allocator, source, root, context.action_name),
         .rule_action => blk: {
-            const rule = ruleNodeForAction(root, context.action_start, context.action_row) orelse return null;
+            const rule = ruleNodeForAction(
+                root,
+                context.action_start,
+                context.action_row,
+            ) orelse return null;
             break :blk try aliasesForRuleAction(allocator, source, rule);
         },
     } orelse return null;
 
-    var label: std.ArrayList(u8) = .empty;
+    var label: ArrayList(u8) = .empty;
     try label.appendSlice(allocator, context.action_name);
     try label.append(allocator, '(');
     try label.appendSlice(allocator, aliases);
@@ -111,9 +130,12 @@ pub fn signatureHelp(
     const signature_label = try label.toOwnedSlice(allocator);
 
     const parameters = try signatureParameters(allocator, aliases);
-    const active_parameter = activeActionParameter(source[context.open_end..context.index], parameters.len);
+    const active_parameter = activeActionParameter(
+        source[context.open_end..context.index],
+        parameters.len,
+    );
 
-    const signatures = try allocator.alloc(types.SignatureInformation, 1);
+    const signatures = try allocator.alloc(SignatureInformation, 1);
     signatures[0] = .{
         .label = signature_label,
         .parameters = parameters,
@@ -131,15 +153,24 @@ pub fn signatureHelp(
 pub fn completeImplAliases(
     allocator: Allocator,
     source: []const u8,
-    root: ts.Node,
-    position: types.Position,
-    encoding: lsp.offsets.Encoding,
-) OOM!?[]const types.CompletionItem {
+    root: Node,
+    position: Position,
+    encoding: Encoding,
+) OOM!?[]const CompletionItem {
     const context = implAliasContext(source, root, position, encoding) orelse return null;
-    const aliases = try actionAliasesForName(allocator, source, root, context.action_name) orelse return null;
-    if (context.prefix.len != 0 and !std.mem.startsWith(u8, aliases, context.prefix)) return null;
+    const aliases = try actionAliasesForName(
+        allocator,
+        source,
+        root,
+        context.action_name,
+    ) orelse return null;
+    if (context.prefix.len != 0 and !std.mem.startsWith(
+        u8,
+        aliases,
+        context.prefix,
+    )) return null;
 
-    const items = try allocator.alloc(types.CompletionItem, 1);
+    const items = try allocator.alloc(CompletionItem, 1);
     items[0] = .{
         .label = aliases,
         .kind = .Variable,
@@ -157,16 +188,29 @@ pub fn completeImplAliases(
 pub fn completeRuleActionAliases(
     allocator: Allocator,
     source: []const u8,
-    root: ts.Node,
-    position: types.Position,
-    encoding: lsp.offsets.Encoding,
-) OOM!?[]const types.CompletionItem {
-    const context = ruleActionAliasContext(source, root, position, encoding) orelse return null;
-    const rule = ruleNodeForAction(root, context.action_start, context.action_row) orelse return null;
+    root: Node,
+    position: Position,
+    encoding: Encoding,
+) OOM!?[]const CompletionItem {
+    const context = ruleActionAliasContext(
+        source,
+        root,
+        position,
+        encoding,
+    ) orelse return null;
+    const rule = ruleNodeForAction(
+        root,
+        context.action_start,
+        context.action_row,
+    ) orelse return null;
     const aliases = try aliasesForRuleAction(allocator, source, rule) orelse return null;
-    if (context.prefix.len != 0 and !std.mem.startsWith(u8, aliases, context.prefix)) return null;
+    if (context.prefix.len != 0 and !std.mem.startsWith(
+        u8,
+        aliases,
+        context.prefix,
+    )) return null;
 
-    const items = try allocator.alloc(types.CompletionItem, 1);
+    const items = try allocator.alloc(CompletionItem, 1);
     items[0] = .{
         .label = aliases,
         .kind = .Variable,
@@ -180,18 +224,19 @@ pub fn completeRuleActionAliases(
     return items;
 }
 
-/// Returns grammar-particle completions for terminals, nonterminals, token classes, and multiterminals.
+/// Returns grammar-particle completions for terminals, nonterminals, token classes, and
+/// multiterminals.
 pub fn completeGrammarParticles(
     allocator: Allocator,
     source: []const u8,
-    root: ts.Node,
-    position: types.Position,
-    encoding: lsp.offsets.Encoding,
-) OOM!?[]const types.CompletionItem {
+    root: Node,
+    position: Position,
+    encoding: Encoding,
+) OOM!?[]const CompletionItem {
     const context = particleContext(source, root, position, encoding) orelse return null;
 
-    var particles: std.ArrayList(Particle) = .empty;
-    var seen: std.StringHashMapUnmanaged(usize) = .empty;
+    var particles: ArrayList(Particle) = .empty;
+    var seen: StringHashMapUnmanaged(usize) = .empty;
     defer seen.deinit(allocator);
 
     try collectGrammarParticles(allocator, source, root, &particles, &seen);
@@ -202,10 +247,11 @@ pub fn completeGrammarParticles(
     }
     if (match_count == 0) return null;
 
-    const items = try allocator.alloc(types.CompletionItem, match_count);
+    const items = try allocator.alloc(CompletionItem, match_count);
     var next: usize = 0;
     for (particles.items) |particle| {
-        const filter_text = filterTextForParticle(particle, context.prefix) orelse continue;
+        const filter_text = filterTextForParticle(particle, context.prefix) orelse
+            continue;
         items[next] = .{
             .label = particle.label,
             .kind = completionKindForParticle(particle.kind),
@@ -226,10 +272,10 @@ pub fn completeGrammarParticles(
 pub fn completeDirectives(
     allocator: Allocator,
     source: []const u8,
-    root: ts.Node,
-    position: types.Position,
-    encoding: lsp.offsets.Encoding,
-) OOM!?[]const types.CompletionItem {
+    root: Node,
+    position: Position,
+    encoding: Encoding,
+) OOM!?[]const CompletionItem {
     const context = directiveContext(source, root, position, encoding) orelse return null;
 
     var match_count: usize = 0;
@@ -238,7 +284,7 @@ pub fn completeDirectives(
     }
     if (match_count == 0) return null;
 
-    const items = try allocator.alloc(types.CompletionItem, match_count);
+    const items = try allocator.alloc(CompletionItem, match_count);
     var next: usize = 0;
     for (directives) |directive| {
         if (!std.mem.startsWith(u8, directive, context.prefix)) continue;
@@ -258,9 +304,9 @@ pub fn completeDirectives(
 
 fn actionSignatureContext(
     source: []const u8,
-    _: ts.Node,
-    position: types.Position,
-    encoding: lsp.offsets.Encoding,
+    _: Node,
+    position: Position,
+    encoding: Encoding,
 ) ?ActionSignatureContext {
     const index = lsp.offsets.positionToIndex(source, position, encoding);
     const open = actionOpenBefore(source, index) orelse return null;
@@ -327,11 +373,17 @@ fn containsAnyByte(haystack: []const u8, needles: []const u8) bool {
 
 fn ruleActionAliasContext(
     source: []const u8,
-    root: ts.Node,
-    position: types.Position,
-    encoding: lsp.offsets.Encoding,
+    root: Node,
+    position: Position,
+    encoding: Encoding,
 ) ?RuleActionAliasContext {
-    const action = actionArgumentContext(source, root, position, encoding, .rule_action) orelse return null;
+    const action = actionArgumentContext(
+        source,
+        root,
+        position,
+        encoding,
+        .rule_action,
+    ) orelse return null;
     return .{
         .prefix = action.prefix,
         .replace_range = action.replace_range,
@@ -342,11 +394,17 @@ fn ruleActionAliasContext(
 
 fn implAliasContext(
     source: []const u8,
-    root: ts.Node,
-    position: types.Position,
-    encoding: lsp.offsets.Encoding,
+    root: Node,
+    position: Position,
+    encoding: Encoding,
 ) ?ImplAliasContext {
-    const action = actionArgumentContext(source, root, position, encoding, .impl) orelse return null;
+    const action = actionArgumentContext(
+        source,
+        root,
+        position,
+        encoding,
+        .impl,
+    ) orelse return null;
     return .{
         .action_name = sliceForNode(source, action.action_name),
         .prefix = action.prefix,
@@ -356,9 +414,9 @@ fn implAliasContext(
 
 fn actionArgumentContext(
     source: []const u8,
-    root: ts.Node,
-    position: types.Position,
-    encoding: lsp.offsets.Encoding,
+    root: Node,
+    position: Position,
+    encoding: Encoding,
     kind: ActionArgumentKind,
 ) ?ActionArgumentContext {
     const index = lsp.offsets.positionToIndex(source, position, encoding);
@@ -383,7 +441,12 @@ fn actionArgumentContext(
         if (!close.isMissing() and close.endByte() <= index) return null;
     }
 
-    const arg = actionArgumentTextRange(source, index, open.endByte(), kind) orelse return null;
+    const arg = actionArgumentTextRange(
+        source,
+        index,
+        open.endByte(),
+        kind,
+    ) orelse return null;
     return .{
         .action_name = action_name,
         .prefix = source[arg.start..index],
@@ -394,10 +457,12 @@ fn actionArgumentContext(
     };
 }
 
-fn actionArgumentParent(root: ts.Node, index: usize) ?ts.Node {
+fn actionArgumentParent(root: Node, index: usize) ?Node {
     var cursor = nodeNearByte(root, index);
     while (true) {
-        if (isActionArgumentParent(cursor) and firstNamedChildOfKind(cursor, "action_name") != null) {
+        if (isActionArgumentParent(cursor) and
+            firstNamedChildOfKind(cursor, "action_name") != null)
+        {
             return cursor;
         }
         cursor = cursor.parent() orelse break;
@@ -405,17 +470,22 @@ fn actionArgumentParent(root: ts.Node, index: usize) ?ts.Node {
     return null;
 }
 
-fn isActionArgumentParent(node: ts.Node) bool {
+fn isActionArgumentParent(node: Node) bool {
     const kind = node.kind();
     return std.mem.eql(u8, kind, "named_action") or std.mem.eql(u8, kind, "ERROR");
 }
 
-fn isImplActionParent(node: ts.Node) bool {
+fn isImplActionParent(node: Node) bool {
     if (hasDirectChildOfKind(node, "impl_name")) return true;
     const parent = node.parent() orelse return false;
-    return std.mem.eql(u8, parent.kind(), "directive") and hasDirectChildOfKind(parent, "impl_name");
+    return std.mem.eql(
+        u8,
+        parent.kind(),
+        "directive",
+    ) and hasDirectChildOfKind(parent, "impl_name");
 }
 
+/// Half-open byte range within source text.
 const ByteRange = struct {
     start: usize,
     end: usize,
@@ -456,14 +526,14 @@ fn isActionArgumentByte(byte: u8, kind: ActionArgumentKind) bool {
 fn actionAliasesForName(
     allocator: Allocator,
     source: []const u8,
-    root: ts.Node,
+    root: Node,
     action_name: []const u8,
 ) OOM!?[]const u8 {
-    var aliases: std.ArrayList([]const u8) = .empty;
+    var aliases: ArrayList([]const u8) = .empty;
     try collectActionAliases(source, root, action_name, &aliases, allocator);
     if (aliases.items.len == 0) return null;
 
-    var formatted: std.ArrayList(u8) = .empty;
+    var formatted: ArrayList(u8) = .empty;
     for (aliases.items, 0..) |alias, index| {
         if (index == 1) {
             try formatted.appendSlice(allocator, "; ");
@@ -475,7 +545,10 @@ fn actionAliasesForName(
     return try formatted.toOwnedSlice(allocator);
 }
 
-fn signatureParameters(allocator: Allocator, aliases: []const u8) OOM![]const types.ParameterInformation {
+fn signatureParameters(
+    allocator: Allocator,
+    aliases: []const u8,
+) OOM![]const ParameterInformation {
     var count: usize = 0;
     var start: usize = 0;
     while (start <= aliases.len) {
@@ -486,7 +559,7 @@ fn signatureParameters(allocator: Allocator, aliases: []const u8) OOM![]const ty
         start = end + 1;
     }
 
-    const parameters = try allocator.alloc(types.ParameterInformation, count);
+    const parameters = try allocator.alloc(ParameterInformation, count);
     var next: usize = 0;
     start = 0;
     while (start <= aliases.len) {
@@ -522,9 +595,9 @@ fn activeActionParameter(argument_text: []const u8, parameter_count: usize) ?u32
 
 fn collectActionAliases(
     source: []const u8,
-    node: ts.Node,
+    node: Node,
     action_name: []const u8,
-    aliases: *std.ArrayList([]const u8),
+    aliases: *ArrayList([]const u8),
     allocator: Allocator,
 ) OOM!void {
     if (std.mem.eql(u8, node.kind(), "named_action") and isActionDefinition(node)) {
@@ -540,12 +613,18 @@ fn collectActionAliases(
     const child_count = node.namedChildCount();
     var index: u32 = 0;
     while (index < child_count) : (index += 1) {
-        try collectActionAliases(source, node.namedChild(index).?, action_name, aliases, allocator);
+        try collectActionAliases(
+            source,
+            node.namedChild(index).?,
+            action_name,
+            aliases,
+            allocator,
+        );
         if (aliases.items.len != 0) return;
     }
 }
 
-fn isActionDefinition(node: ts.Node) bool {
+fn isActionDefinition(node: Node) bool {
     const parent = node.parent() orelse return false;
     const kind = parent.kind();
     return std.mem.eql(u8, kind, "grammar_rule") or std.mem.eql(u8, kind, "ditto_rule");
@@ -553,8 +632,8 @@ fn isActionDefinition(node: ts.Node) bool {
 
 fn collectRuleAliases(
     source: []const u8,
-    node: ts.Node,
-    aliases: *std.ArrayList([]const u8),
+    node: Node,
+    aliases: *ArrayList([]const u8),
     allocator: Allocator,
 ) OOM!void {
     const child_count = node.namedChildCount();
@@ -567,16 +646,19 @@ fn collectRuleAliases(
     }
 }
 
-fn ruleNodeForAction(root: ts.Node, action_start: usize, action_row: u32) ?ts.Node {
-    const direct = root.namedDescendantForByteRange(@intCast(action_start), @intCast(action_start)) orelse root;
+fn ruleNodeForAction(root: Node, action_start: usize, action_row: u32) ?Node {
+    const direct = root.namedDescendantForByteRange(
+        @intCast(action_start),
+        @intCast(action_start),
+    ) orelse root;
     if (containingRuleNode(direct)) |rule| return rule;
 
-    var best: ?ts.Node = null;
+    var best: ?Node = null;
     findBestRuleBeforeAction(root, action_start, action_row, &best);
     return best;
 }
 
-fn containingRuleNode(node: ts.Node) ?ts.Node {
+fn containingRuleNode(node: Node) ?Node {
     var cursor = node;
     while (true) {
         if (isRuleNode(cursor)) return cursor;
@@ -584,7 +666,12 @@ fn containingRuleNode(node: ts.Node) ?ts.Node {
     }
 }
 
-fn findBestRuleBeforeAction(node: ts.Node, action_start: usize, action_row: u32, best: *?ts.Node) void {
+fn findBestRuleBeforeAction(
+    node: Node,
+    action_start: usize,
+    action_row: u32,
+    best: *?Node,
+) void {
     if (isRuleNode(node)) {
         const start: usize = node.startByte();
         if (node.startPoint().row == action_row and start <= action_start) {
@@ -597,18 +684,27 @@ fn findBestRuleBeforeAction(node: ts.Node, action_start: usize, action_row: u32,
     const child_count = node.namedChildCount();
     var index: u32 = 0;
     while (index < child_count) : (index += 1) {
-        findBestRuleBeforeAction(node.namedChild(index).?, action_start, action_row, best);
+        findBestRuleBeforeAction(
+            node.namedChild(index).?,
+            action_start,
+            action_row,
+            best,
+        );
     }
 }
 
-fn isRuleNode(node: ts.Node) bool {
+fn isRuleNode(node: Node) bool {
     const kind = node.kind();
     return std.mem.eql(u8, kind, "grammar_rule") or std.mem.eql(u8, kind, "ditto_rule");
 }
 
-fn aliasesForRuleAction(allocator: Allocator, source: []const u8, rule: ts.Node) OOM!?[]const u8 {
-    var lhs_aliases: std.ArrayList([]const u8) = .empty;
-    var rhs_aliases: std.ArrayList([]const u8) = .empty;
+fn aliasesForRuleAction(
+    allocator: Allocator,
+    source: []const u8,
+    rule: Node,
+) OOM!?[]const u8 {
+    var lhs_aliases: ArrayList([]const u8) = .empty;
+    var rhs_aliases: ArrayList([]const u8) = .empty;
 
     const child_count = rule.namedChildCount();
     var index: u32 = 0;
@@ -623,7 +719,7 @@ fn aliasesForRuleAction(allocator: Allocator, source: []const u8, rule: ts.Node)
 
     if (lhs_aliases.items.len == 0 and rhs_aliases.items.len == 0) return null;
 
-    var formatted: std.ArrayList(u8) = .empty;
+    var formatted: ArrayList(u8) = .empty;
     try appendAliasList(allocator, &formatted, lhs_aliases.items);
     if (rhs_aliases.items.len != 0) {
         if (lhs_aliases.items.len != 0) {
@@ -640,7 +736,11 @@ fn aliasesForRuleAction(allocator: Allocator, source: []const u8, rule: ts.Node)
     return try formatted.toOwnedSlice(allocator);
 }
 
-fn appendAliasList(allocator: Allocator, formatted: *std.ArrayList(u8), aliases: []const []const u8) OOM!void {
+fn appendAliasList(
+    allocator: Allocator,
+    formatted: *ArrayList(u8),
+    aliases: []const []const u8,
+) OOM!void {
     for (aliases, 0..) |alias, index| {
         if (index != 0) try formatted.appendSlice(allocator, ", ");
         try formatted.appendSlice(allocator, alias);
@@ -649,9 +749,9 @@ fn appendAliasList(allocator: Allocator, formatted: *std.ArrayList(u8), aliases:
 
 fn directiveContext(
     source: []const u8,
-    root: ts.Node,
-    position: types.Position,
-    encoding: lsp.offsets.Encoding,
+    root: Node,
+    position: Position,
+    encoding: Encoding,
 ) ?DirectiveContext {
     const index = lsp.offsets.positionToIndex(source, position, encoding);
     const node = directiveNameNode(source, root, index) orelse return null;
@@ -670,9 +770,9 @@ fn directiveContext(
 
 fn particleContext(
     source: []const u8,
-    root: ts.Node,
-    position: types.Position,
-    encoding: lsp.offsets.Encoding,
+    root: Node,
+    position: Position,
+    encoding: Encoding,
 ) ?ParticleContext {
     const index = lsp.offsets.positionToIndex(source, position, encoding);
     const node = particleNodeAt(root, index) orelse return null;
@@ -691,9 +791,9 @@ fn particleContext(
 fn collectGrammarParticles(
     allocator: Allocator,
     source: []const u8,
-    node: ts.Node,
-    particles: *std.ArrayList(Particle),
-    seen: *std.StringHashMapUnmanaged(usize),
+    node: Node,
+    particles: *ArrayList(Particle),
+    seen: *StringHashMapUnmanaged(usize),
 ) OOM!void {
     if (tokenClassNameNode(node)) |name_node| {
         try appendOrRefineParticle(
@@ -718,14 +818,20 @@ fn collectGrammarParticles(
     const child_count = node.namedChildCount();
     var index: u32 = 0;
     while (index < child_count) : (index += 1) {
-        try collectGrammarParticles(allocator, source, node.namedChild(index).?, particles, seen);
+        try collectGrammarParticles(
+            allocator,
+            source,
+            node.namedChild(index).?,
+            particles,
+            seen,
+        );
     }
 }
 
 fn appendOrRefineParticle(
     allocator: Allocator,
-    particles: *std.ArrayList(Particle),
-    seen: *std.StringHashMapUnmanaged(usize),
+    particles: *ArrayList(Particle),
+    seen: *StringHashMapUnmanaged(usize),
     label: []const u8,
     kind: ParticleKind,
 ) OOM!void {
@@ -739,7 +845,7 @@ fn appendOrRefineParticle(
     try particles.append(allocator, .{ .label = label, .kind = kind });
 }
 
-fn particleKindForNode(node: ts.Node) ?ParticleKind {
+fn particleKindForNode(node: Node) ?ParticleKind {
     const parent = node.parent() orelse return null;
     const parent_kind = parent.kind();
     const node_kind = node.kind();
@@ -758,7 +864,7 @@ fn particleKindForNode(node: ts.Node) ?ParticleKind {
     return null;
 }
 
-fn completionKindForParticle(kind: ParticleKind) types.CompletionItemKind {
+fn completionKindForParticle(kind: ParticleKind) CompletionItemKind {
     return switch (kind) {
         .nonterminal => .Class,
         .token_class => .Constant,
@@ -788,14 +894,14 @@ fn filterTextForParticle(particle: Particle, prefix: []const u8) ?[]const u8 {
     return null;
 }
 
-fn tokenClassNameNode(directive: ts.Node) ?ts.Node {
+fn tokenClassNameNode(directive: Node) ?Node {
     if (!std.mem.eql(u8, directive.kind(), "directive")) return null;
     _ = firstNamedChildOfKind(directive, "arg_directive_name") orelse return null;
     _ = firstNamedChildOfKind(directive, "multiterminal") orelse return null;
     return firstNamedChildOfKind(directive, "nonterminal");
 }
 
-fn directiveNameNode(source: []const u8, root: ts.Node, index: usize) ?ts.Node {
+fn directiveNameNode(source: []const u8, root: Node, index: usize) ?Node {
     var node = nodeNearByte(root, index);
     while (true) {
         if (isDirectiveNameKind(node.kind())) return node;
@@ -818,10 +924,18 @@ fn isDirectiveNameKind(kind: []const u8) bool {
         std.mem.eql(u8, kind, "impl_name");
 }
 
-fn directiveTokenStart(source: []const u8, node: ts.Node) usize {
+fn directiveTokenStart(source: []const u8, node: Node) usize {
     if (node.parent()) |parent| {
         const parent_kind = parent.kind();
-        if ((std.mem.eql(u8, parent_kind, "directive") or std.mem.eql(u8, parent_kind, "bad_directive")) and
+        if ((std.mem.eql(
+            u8,
+            parent_kind,
+            "directive",
+        ) or std.mem.eql(
+            u8,
+            parent_kind,
+            "bad_directive",
+        )) and
             parent.startByte() < source.len and
             source[parent.startByte()] == '%')
         {
@@ -831,7 +945,7 @@ fn directiveTokenStart(source: []const u8, node: ts.Node) usize {
     return node.startByte();
 }
 
-fn particleNodeAt(root: ts.Node, index: usize) ?ts.Node {
+fn particleNodeAt(root: Node, index: usize) ?Node {
     var node = nodeNearByte(root, index);
     if (containingNodeOfKind(node, "multiterminal")) |multiterminal| {
         if (particleKindForNode(multiterminal) != null) return multiterminal;
@@ -843,7 +957,7 @@ fn particleNodeAt(root: ts.Node, index: usize) ?ts.Node {
     }
 }
 
-fn containingNodeOfKind(node: ts.Node, kind: []const u8) ?ts.Node {
+fn containingNodeOfKind(node: Node, kind: []const u8) ?Node {
     var cursor = node;
     while (true) {
         if (std.mem.eql(u8, cursor.kind(), kind)) return cursor;
@@ -851,22 +965,23 @@ fn containingNodeOfKind(node: ts.Node, kind: []const u8) ?ts.Node {
     }
 }
 
-fn nodeNearByte(root: ts.Node, index: usize) ts.Node {
+fn nodeNearByte(root: Node, index: usize) Node {
     const start = if (index == 0) 0 else index - 1;
     return root.descendantForByteRange(@intCast(start), @intCast(index)) orelse root;
 }
 
-fn childOfKindAfter(node: ts.Node, kind: []const u8, after: usize) ?ts.Node {
+fn childOfKindAfter(node: Node, kind: []const u8, after: usize) ?Node {
     const child_count = node.childCount();
     var index: u32 = 0;
     while (index < child_count) : (index += 1) {
         const child = node.child(index).?;
-        if (child.startByte() >= after and std.mem.eql(u8, child.kind(), kind)) return child;
+        if (child.startByte() >= after and
+            std.mem.eql(u8, child.kind(), kind)) return child;
     }
     return null;
 }
 
-fn hasDirectChildOfKind(node: ts.Node, kind: []const u8) bool {
+fn hasDirectChildOfKind(node: Node, kind: []const u8) bool {
     const child_count = node.namedChildCount();
     var index: u32 = 0;
     while (index < child_count) : (index += 1) {
@@ -876,7 +991,7 @@ fn hasDirectChildOfKind(node: ts.Node, kind: []const u8) bool {
     return false;
 }
 
-fn firstNamedChildOfKind(node: ts.Node, kind: []const u8) ?ts.Node {
+fn firstNamedChildOfKind(node: Node, kind: []const u8) ?Node {
     const child_count = node.namedChildCount();
     var index: u32 = 0;
     while (index < child_count) : (index += 1) {
@@ -886,7 +1001,7 @@ fn firstNamedChildOfKind(node: ts.Node, kind: []const u8) ?ts.Node {
     return null;
 }
 
-fn sliceForNode(source: []const u8, node: ts.Node) []const u8 {
+fn sliceForNode(source: []const u8, node: Node) []const u8 {
     return source[node.startByte()..node.endByte()];
 }
 
@@ -908,7 +1023,7 @@ const testing_allocator = testing.allocator;
 
 fn completionLabels(
     allocator: Allocator,
-    items: []const types.CompletionItem,
+    items: []const CompletionItem,
 ) OOM![]const []const u8 {
     const labels = try allocator.alloc([]const u8, items.len);
     for (items, labels) |item, *label| {
@@ -917,23 +1032,24 @@ fn completionLabels(
     return labels;
 }
 
+/// Owned syntax tree and source for completion tests.
 const ParsedTestSource = struct {
-    tree: *ts.Tree,
+    tree: *Tree,
 
     fn deinit(parsed: *ParsedTestSource) void {
         parsed.tree.destroy();
     }
 
-    fn root(parsed: ParsedTestSource) ts.Node {
+    fn root(parsed: ParsedTestSource) Node {
         return parsed.tree.rootNode();
     }
 };
 
 fn parseTestSource(source: []const u8) !ParsedTestSource {
-    const parser = ts.Parser.create();
+    const parser = Parser.create();
     defer parser.destroy();
 
-    try parser.setLanguage(ts.Language.fromRaw(zitron_grammar.language()));
+    try parser.setLanguage(Language.fromRaw(zitron_grammar.language()));
     return .{ .tree = parser.parseString(source, null) orelse return error.ParseFailed };
 }
 
@@ -1054,3 +1170,18 @@ const lsp = @import("lsp");
 const ts = @import("tree-sitter");
 const types = lsp.types.flat;
 const zitron_grammar = @import("tree_sitter_zitron");
+
+const Range = types.Range;
+const Node = ts.Node;
+const Position = types.Position;
+const Encoding = lsp.offsets.Encoding;
+const SignatureHelp = types.SignatureHelp;
+const ArrayList = std.ArrayList;
+const SignatureInformation = types.SignatureInformation;
+const CompletionItem = types.CompletionItem;
+const StringHashMapUnmanaged = std.StringHashMapUnmanaged;
+const ParameterInformation = types.ParameterInformation;
+const CompletionItemKind = types.CompletionItemKind;
+const Tree = ts.Tree;
+const Parser = ts.Parser;
+const Language = ts.Language;

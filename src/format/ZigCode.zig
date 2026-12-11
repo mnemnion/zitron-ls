@@ -19,14 +19,19 @@ pub const Queue = struct {
     buffer: [16]*Job = undefined,
     queue: std.Io.Queue(*Job) = undefined,
     worker: ?std.Io.Future(void) = null,
-    results: std.heap.ArenaAllocator,
-    scratch: std.heap.ArenaAllocator,
+    results: ArenaAllocator,
+    scratch: ArenaAllocator,
     started: bool = false,
     oom: bool = false,
 
     /// Initialize in its final address before submitting borrowed jobs.
     pub fn init(queue: *Queue, io: std.Io, executable: ?[]const u8) void {
-        queue.* = .{ .io = io, .executable = executable, .results = .init(std.heap.smp_allocator), .scratch = .init(std.heap.smp_allocator) };
+        queue.* = .{
+            .io = io,
+            .executable = executable,
+            .results = .init(std.heap.smp_allocator),
+            .scratch = .init(std.heap.smp_allocator),
+        };
         queue.queue = .init(&queue.buffer);
     }
 
@@ -68,14 +73,28 @@ pub const Queue = struct {
     fn process(queue: *Queue, job: *Job) void {
         defer _ = queue.scratch.reset(.{ .retain_with_limit = 256 * 1024 });
         if (queue.scratch.queryCapacity() == 0) {
-            const warm = queue.scratch.allocator().alloc(u8, @min(256 * 1024, @max(4096, job.original.len *| 2))) catch {
+            const warm = queue.scratch.allocator().alloc(
+                u8,
+                @min(
+                    256 * 1024,
+                    @max(
+                        4096,
+                        job.original.len *| 2,
+                    ),
+                ),
+            ) catch {
                 queue.oom = true;
                 job.failed = true;
                 return;
             };
             queue.scratch.allocator().free(warm);
         }
-        const text = formatCode(queue.scratch.allocator(), queue.io, queue.executable, job.*) catch |err| {
+        const text = formatCode(
+            queue.scratch.allocator(),
+            queue.io,
+            queue.executable,
+            job.*,
+        ) catch |err| {
             if (err == error.OutOfMemory) queue.oom = true;
             job.failed = true;
             return;
@@ -88,21 +107,27 @@ pub const Queue = struct {
     }
 };
 
-fn formatCode(allocator: Allocator, io: std.Io, executable: ?[]const u8, job: Job) ![]const u8 {
+fn formatCode(
+    allocator: Allocator,
+    io: std.Io,
+    executable: ?[]const u8,
+    job: Job,
+) ![]const u8 {
     const source = try dedent(allocator, job.original);
-    var aliases: std.StringHashMapUnmanaged(void) = .empty;
+    var aliases: StringHashMapUnmanaged(void) = .empty;
     for (job.aliases) |alias| try aliases.put(allocator, alias, {});
-    var forward: std.StringHashMapUnmanaged([]const u8) = .empty;
-    var reverse: std.StringHashMapUnmanaged([]const u8) = .empty;
-    var macro_map: std.StringHashMapUnmanaged([]const u8) = .empty;
+    var forward: StringHashMapUnmanaged([]const u8) = .empty;
+    var reverse: StringHashMapUnmanaged([]const u8) = .empty;
+    var macro_map: StringHashMapUnmanaged([]const u8) = .empty;
     var collisions = Collisions{ .source = source };
-    var prepared: std.ArrayList(u8) = .empty;
+    var prepared: ArrayList(u8) = .empty;
     var copied_until: usize = 0;
     var offset: usize = 0;
     while (offset < source.len) {
         const start = offset;
         if (offset == 0 or source[offset - 1] == '\n') {
-            const end = std.mem.indexOfScalarPos(u8, source, offset, '\n') orelse source.len;
+            const end = std.mem.indexOfScalarPos(u8, source, offset, '\n') orelse
+                source.len;
             const line = source[offset..end];
             if (isMacro(std.mem.trim(u8, line, " \t\r"))) {
                 const marker = try collisions.uniqueMarker(allocator, macro_map.count());
@@ -121,11 +146,17 @@ fn formatCode(allocator: Allocator, io: std.Io, executable: ?[]const u8, job: Jo
             continue;
         }
         var special_end: usize = offset;
-        if (job.context == .statements and std.mem.startsWith(u8, source[offset..], "$$")) {
+        if (job.context == .statements and std.mem.startsWith(
+            u8,
+            source[offset..],
+            "$$",
+        )) {
             special_end = offset + 2;
         } else if (job.context == .statements and source[offset] == '@') {
             var name_end = offset + 1;
-            while (name_end < source.len and identifierByte(source[name_end])) : (name_end += 1) {}
+            while (name_end < source.len and
+                identifierByte(source[name_end])) : (name_end += 1)
+            {}
             if (aliases.contains(source[offset + 1 .. name_end])) special_end = name_end;
         }
         if (special_end > offset) {
@@ -149,23 +180,39 @@ fn formatCode(allocator: Allocator, io: std.Io, executable: ?[]const u8, job: Jo
     if (modified) try prepared.appendSlice(allocator, source[copied_until..]);
     const code = if (modified) prepared.items else source;
     const wrapper: ?[:0]const u8 = if (job.context == .statements)
-        try std.fmt.allocPrintSentinel(allocator, "fn zitron_format_body() void {{\n{s}\n}}\n", .{code}, 0)
+        try std.fmt.allocPrintSentinel(
+            allocator,
+            "fn zitron_format_body() void {{\n{s}\n}}\n",
+            .{code},
+            0,
+        )
     else
         null;
     const input = wrapper orelse code;
     const formatted = if (executable) |path|
         try runFmt(allocator, io, path, input)
     else
-        try renderCode(allocator, wrapper orelse if (modified) try prepared.toOwnedSliceSentinel(allocator, 0) else try allocator.dupeSentinel(u8, input, 0));
+        try renderCode(
+            allocator,
+            wrapper orelse if (modified) try prepared.toOwnedSliceSentinel(
+                allocator,
+                0,
+            ) else try allocator.dupeSentinel(
+                u8,
+                input,
+                0,
+            ),
+        );
     var body = formatted;
     if (job.context == .statements) {
         if (executable == null) {
             body = try statementBody(formatted);
         } else {
             const terminated = try allocator.dupeSentinel(u8, formatted, 0);
-            var ast = try std.zig.Ast.parse(allocator, terminated, .{});
+            var ast = try Ast.parse(allocator, terminated, .{});
             defer ast.deinit(allocator);
-            if (ast.errors.len != 0 or ast.rootDecls().len != 1) return error.InvalidOutput;
+            if (ast.errors.len != 0 or
+                ast.rootDecls().len != 1) return error.InvalidOutput;
             const declaration = ast.rootDecls()[0];
             if (ast.nodeTag(declaration) != .fn_decl) return error.InvalidOutput;
             const block = ast.nodeData(declaration).node_and_node[1];
@@ -175,7 +222,7 @@ fn formatCode(allocator: Allocator, io: std.Io, executable: ?[]const u8, job: Jo
         }
     }
     if (!modified) return std.mem.trim(u8, body, "\r\n");
-    var restored: std.ArrayList(u8) = .empty;
+    var restored: ArrayList(u8) = .empty;
     var copied: usize = 0;
     var lines = std.mem.splitScalar(u8, body, '\n');
     while (lines.next()) |line| {
@@ -198,7 +245,10 @@ fn formatCode(allocator: Allocator, io: std.Io, executable: ?[]const u8, job: Jo
                 const begin = i;
                 while (i < line.len and identifierByte(line[i])) : (i += 1) {}
                 if (reverse.get(line[begin..i])) |spelling| {
-                    try restored.appendSlice(allocator, body[copied .. line_start + begin]);
+                    try restored.appendSlice(
+                        allocator,
+                        body[copied .. line_start + begin],
+                    );
                     try restored.appendSlice(allocator, spelling);
                     copied = line_start + i;
                 }
@@ -226,7 +276,11 @@ fn statementBody(formatted: []const u8) ![]const u8 {
             '}' => {
                 depth -= 1;
                 if (depth == 0) {
-                    if (std.mem.trim(u8, formatted[i + 1 ..], " \t\r\n").len != 0) return error.InvalidOutput;
+                    if (std.mem.trim(
+                        u8,
+                        formatted[i + 1 ..],
+                        " \t\r\n",
+                    ).len != 0) return error.InvalidOutput;
                     return formatted[header.len..i];
                 }
             },
@@ -237,35 +291,56 @@ fn statementBody(formatted: []const u8) ![]const u8 {
     return error.InvalidOutput;
 }
 
+/// Tracks marker collisions in embedded Zig source.
 const Collisions = struct {
     source: []const u8,
-    pairs: ?std.DynamicBitSetUnmanaged = null,
-    markers: ?std.StringHashMapUnmanaged(void) = null,
+    pairs: ?DynamicBitSetUnmanaged = null,
+    markers: ?StringHashMapUnmanaged(void) = null,
 
-    fn substituteName(collisions: *Collisions, allocator: Allocator, spelling: []const u8, used: std.StringHashMapUnmanaged([]const u8)) ![]const u8 {
+    fn substituteName(
+        collisions: *Collisions,
+        allocator: Allocator,
+        spelling: []const u8,
+        used: StringHashMapUnmanaged([]const u8),
+    ) ![]const u8 {
         const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_";
         if (std.mem.eql(u8, spelling, "$$")) {
             if (collisions.pairs == null) {
                 collisions.pairs = try .initEmpty(allocator, 1 << 16);
-                if (collisions.source.len >= 2) for (collisions.source[0 .. collisions.source.len - 1], collisions.source[1..]) |a, b| {
-                    collisions.pairs.?.set(@as(usize, a) * 256 + b);
-                };
+                if (collisions.source.len >= 2) {
+                    for (
+                        collisions.source[0 .. collisions.source.len - 1],
+                        collisions.source[1..],
+                    ) |a, b| {
+                        collisions.pairs.?.set(@as(usize, a) * 256 + b);
+                    }
+                }
             }
             const present = collisions.pairs.?;
             if (!present.isSet('y' * 256 + 'Y') and !used.contains("yY")) return "yY";
             for (alphabet) |a| {
                 for (alphabet) |b| {
                     const name = [_]u8{ a, b };
-                    if (!present.isSet(@as(usize, a) * 256 + b) and !used.contains(&name)) return allocator.dupe(u8, &name);
+                    if (!present.isSet(@as(usize, a) * 256 + b) and
+                        !used.contains(&name)) return allocator.dupe(u8, &name);
                 }
             }
         } else {
             const name = try allocator.dupe(u8, spelling);
             name[0] = alphabet[0];
-            if (std.mem.indexOf(u8, collisions.source, name) == null and !used.contains(name)) return name;
-            var prefixes: std.StaticBitSet(256) = .empty;
+            if (std.mem.indexOf(
+                u8,
+                collisions.source,
+                name,
+            ) == null and !used.contains(name)) return name;
+            var prefixes: StaticBitSet(256) = .empty;
             var offset: usize = 1;
-            while (std.mem.indexOfPos(u8, collisions.source, offset, spelling[1..])) |start| {
+            while (std.mem.indexOfPos(
+                u8,
+                collisions.source,
+                offset,
+                spelling[1..],
+            )) |start| {
                 prefixes.set(collisions.source[start - 1]);
                 offset = start + 1;
             }
@@ -277,7 +352,11 @@ const Collisions = struct {
         return error.NoSubstitution;
     }
 
-    fn uniqueMarker(collisions: *Collisions, allocator: Allocator, number: usize) OOM![]const u8 {
+    fn uniqueMarker(
+        collisions: *Collisions,
+        allocator: Allocator,
+        number: usize,
+    ) OOM![]const u8 {
         if (collisions.markers == null) {
             collisions.markers = .empty;
             var offset: usize = 0;
@@ -287,10 +366,17 @@ const Collisions = struct {
                     continue;
                 };
                 var end = digits;
-                while (end < collisions.source.len and std.ascii.isDigit(collisions.source[end])) {
+                while (end < collisions.source.len and
+                    std.ascii.isDigit(collisions.source[end]))
+                {
                     end += 1;
-                    if (end - digits <= MAX_DECIMAL_DIGITS and (end - digits == 1 or collisions.source[digits] != '0'))
-                        try collisions.markers.?.put(allocator, collisions.source[start..end], {});
+                    if (end - digits <= MAX_DECIMAL_DIGITS and (end - digits == 1 or
+                        collisions.source[digits] != '0'))
+                        try collisions.markers.?.put(
+                            allocator,
+                            collisions.source[start..end],
+                            {},
+                        );
                 }
                 offset = end;
             }
@@ -298,7 +384,11 @@ const Collisions = struct {
         var buffer: [64]u8 = undefined;
         var salt: usize = 0;
         while (true) : (salt += 1) {
-            const marker = std.fmt.bufPrint(&buffer, "ZITRON_FORMAT_{d}_{d}", .{ number, salt }) catch unreachable;
+            const marker = std.fmt.bufPrint(
+                &buffer,
+                "ZITRON_FORMAT_{d}_{d}",
+                .{ number, salt },
+            ) catch unreachable;
             if (!collisions.markers.?.contains(marker)) return allocator.dupe(u8, marker);
         }
     }
@@ -314,11 +404,12 @@ fn markerDigits(source: []const u8, start: usize) ?usize {
     var i = start + "ZITRON_FORMAT_".len;
     const first = i;
     while (i < source.len and std.ascii.isDigit(source[i])) : (i += 1) {}
-    if (i == first or i - first > MAX_DECIMAL_DIGITS or (i - first > 1 and source[first] == '0') or i == source.len or source[i] != '_') return null;
+    if (i == first or i - first > MAX_DECIMAL_DIGITS or (i - first > 1 and
+        source[first] == '0') or i == source.len or source[i] != '_') return null;
     return i + 1;
 }
 
-fn containsMarker(source: []const u8, markers: std.StringHashMapUnmanaged([]const u8)) bool {
+fn containsMarker(source: []const u8, markers: StringHashMapUnmanaged([]const u8)) bool {
     if (markers.count() == 0) return false;
     var offset: usize = 0;
     while (markerStart(source, offset)) |start| {
@@ -329,7 +420,9 @@ fn containsMarker(source: []const u8, markers: std.StringHashMapUnmanaged([]cons
         var end = digits;
         while (end < source.len and std.ascii.isDigit(source[end])) {
             end += 1;
-            if (end - digits <= MAX_DECIMAL_DIGITS and (end - digits == 1 or source[digits] != '0') and markers.contains(source[start..end])) return true;
+            if (end - digits <= MAX_DECIMAL_DIGITS and (end - digits == 1 or
+                source[digits] != '0') and
+                markers.contains(source[start..end])) return true;
         }
         offset = end;
     }
@@ -347,7 +440,7 @@ fn dedent(allocator: Allocator, source: []const u8) OOM![]const u8 {
         indent = @min(indent, count);
     }
     if (indent == 0 or indent == std.math.maxInt(usize)) return source;
-    var output: std.ArrayList(u8) = .empty;
+    var output: ArrayList(u8) = .empty;
     lines.reset();
     var first = true;
     while (lines.next()) |line| {
@@ -367,7 +460,12 @@ pub fn opaqueEnd(source: []const u8, start: usize) usize {
         return std.mem.indexOfScalarPos(u8, source, start, '\n') orelse source.len;
     }
     if (std.mem.startsWith(u8, rest, "/*")) {
-        return if (std.mem.indexOfPos(u8, source, start + 2, "*/")) |end| end + 2 else source.len;
+        return if (std.mem.indexOfPos(
+            u8,
+            source,
+            start + 2,
+            "*/",
+        )) |end| end + 2 else source.len;
     }
     if (source[start] == '"' or source[start] == '\'') {
         var i = start + 1;
@@ -391,11 +489,12 @@ fn isMacro(line: []const u8) bool {
     const end = std.mem.indexOfAny(u8, body, " \t\r(") orelse body.len;
     const name = body[0..end];
     return std.mem.eql(u8, name, "if") or std.mem.eql(u8, name, "ifdef") or
-        std.mem.eql(u8, name, "ifndef") or std.mem.eql(u8, name, "else") or std.mem.eql(u8, name, "endif");
+        std.mem.eql(u8, name, "ifndef") or std.mem.eql(u8, name, "else") or
+        std.mem.eql(u8, name, "endif");
 }
 
 fn renderCode(allocator: Allocator, input: [:0]const u8) ![]const u8 {
-    var ast = try std.zig.Ast.parse(allocator, input, .{});
+    var ast = try Ast.parse(allocator, input, .{});
     defer ast.deinit(allocator);
     if (ast.errors.len != 0) return error.InvalidCode;
     return ast.renderAlloc(allocator);
@@ -406,7 +505,12 @@ fn writeInput(io: std.Io, file: std.Io.File, input: []const u8) !void {
     try file.writeStreamingAll(io, input);
 }
 
-fn runFmt(allocator: Allocator, io: std.Io, executable: []const u8, input: []const u8) ![]const u8 {
+fn runFmt(
+    allocator: Allocator,
+    io: std.Io,
+    executable: []const u8,
+    input: []const u8,
+) ![]const u8 {
     var child = try std.process.spawn(io, .{
         .argv = &.{ executable, "fmt", "--stdin" },
         .stdin = .pipe,
@@ -457,13 +561,16 @@ test "format worker results survive scratch release and failed neighboring jobs"
             try std.testing.expect(job.result == null);
         } else {
             try std.testing.expect(!job.failed);
-            try std.testing.expectEqualStrings(if (index % 3 == 0) "    x = 1;" else "    y = 2;", job.result.?);
+            try std.testing.expectEqualStrings(
+                if (index % 3 == 0) "    x = 1;" else "    y = 2;",
+                job.result.?,
+            );
         }
     }
 }
 
 test "format marker collision index bounds long decimal lookalikes" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
     const prefix = "ZITRON_FORMAT_0_";
@@ -474,17 +581,27 @@ test "format marker collision index bounds long decimal lookalikes" {
     const marker = try collisions.uniqueMarker(allocator, 0);
     try std.testing.expectEqualStrings("ZITRON_FORMAT_0_0", marker);
     try std.testing.expectEqual(MAX_DECIMAL_DIGITS, collisions.markers.?.count());
-    var markers: std.StringHashMapUnmanaged([]const u8) = .empty;
+    var markers: StringHashMapUnmanaged([]const u8) = .empty;
     try markers.put(allocator, marker, "");
     try std.testing.expect(!containsMarker(source, markers));
     try markers.put(allocator, "ZITRON_FORMAT_0_1", "");
     try std.testing.expect(containsMarker(source, markers));
     source[prefix.len] = '0';
     var zero = Collisions{ .source = source };
-    try std.testing.expectEqualStrings("ZITRON_FORMAT_0_1", try zero.uniqueMarker(allocator, 0));
+    try std.testing.expectEqualStrings(
+        "ZITRON_FORMAT_0_1",
+        try zero.uniqueMarker(allocator, 0),
+    );
     try std.testing.expectEqual(1, zero.markers.?.count());
 }
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const OOM = Allocator.Error;
+
+const ArenaAllocator = std.heap.ArenaAllocator;
+const StringHashMapUnmanaged = std.StringHashMapUnmanaged;
+const ArrayList = std.ArrayList;
+const Ast = std.zig.Ast;
+const DynamicBitSetUnmanaged = std.DynamicBitSetUnmanaged;
+const StaticBitSet = std.StaticBitSet;
