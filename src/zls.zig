@@ -11,6 +11,7 @@ config_manager: *Manager,
 capture_transport: *CaptureTransport,
 server: *Server,
 completion_triggers: []const []const u8,
+parsers_dirty: bool = false,
 
 /// Errors returned by this module.
 pub const Error =
@@ -38,7 +39,10 @@ pub fn init(
     config_manager.* = try Manager.init(io, allocator, owned_environ_map);
     errdefer config_manager.deinit();
 
-    var config: UnresolvedConfig = .{
+    const cache = try cachePath(io, allocator, owned_environ_map);
+    defer if (cache) |path| allocator.free(path);
+    const config: UnresolvedConfig = .{
+        .global_cache_path = cache,
         .semantic_tokens = .full,
         .prefer_ast_check_as_child_process = true,
         .inlay_hints_exclude_single_argument = false,
@@ -155,6 +159,7 @@ pub fn openDocument(
             .text = text,
         },
     });
+    adapter.parsers_dirty = true;
 }
 
 /// Apply incremental changes to an open ZLS document.
@@ -221,8 +226,156 @@ pub fn request(
     comptime method: []const u8,
     params: ParamsType(method),
 ) Error!ResultType(method) {
-    const result = try adapter.server.sendRequestSync(arena, method, params);
-    return result;
+    return try adapter.server.sendRequestSync(arena, method, params);
+}
+
+/// ZLS sees the parser for `foo.zy` as a virtual `foo.zitron.zig` beside the
+/// grammar. The build graph names the generated `foo.zig` as the module root,
+/// so ZLS can't infer which named imports are available to the virtual file.
+///
+/// Match each open virtual file to its module using the grammar path in
+/// Zitron's generated header. If several modules match, prefer the one that
+/// resolves the most `@import` calls. Leave ties unresolved.
+pub fn associateParsers(adapter: *Adapter) Error!void {
+    if (!adapter.parsers_dirty) return;
+    const store = &adapter.server.document_store;
+    var handles = DocumentStore.HandleIterator{ .store = store };
+    while (handles.next()) |handle| {
+        if (!handle.lsp_synced or !handle.uri.isFileScheme()) continue;
+
+        const associated = try handle.getAssociatedBuildFile(store);
+        if (associated == .unresolved) continue;
+        const path = handle.uri.toFsPath(adapter.allocator) catch |err| switch (err) {
+            error.UnsupportedScheme => continue,
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+        defer adapter.allocator.free(path);
+        if (associated == .resolved and
+            std.mem.eql(u8, associated.resolved.root_source_file, path)) continue;
+        const stem = std.mem.cutSuffix(u8, path, ".zitron.zig") orelse continue;
+        const grammar = try std.mem.concat(adapter.allocator, u8, &.{ stem, ".zy" });
+        defer adapter.allocator.free(grammar);
+        var parent = Dir.path.dirname(grammar);
+        while (parent) |root| : (parent = Dir.path.dirname(root)) {
+            const build_path = try Dir.path.join(
+                adapter.allocator,
+                &.{ root, "build.zig" },
+            );
+            defer adapter.allocator.free(build_path);
+            const uri = try Uri.fromPath(adapter.allocator, build_path);
+            defer uri.deinit(adapter.allocator);
+            const build = store.getBuildFile(uri) orelse continue;
+            const selected = blk: {
+                const config = build.tryLockConfig(adapter.io) orelse continue;
+                defer build.unlockConfig(adapter.io);
+                const current = associated == .resolved and
+                    associated.resolved.build_file == build;
+                const file = parserModule(
+                    adapter.io,
+                    config.modules.map,
+                    &handle.tree,
+                    root,
+                    grammar,
+                );
+                if (file) |path_name| break :blk try store.allocator.dupe(u8, path_name);
+                if (!current) continue;
+                break :blk null;
+            };
+            setParserModule(store, handle, build, selected);
+            break;
+        }
+    }
+    adapter.parsers_dirty = false;
+}
+
+fn parserModule(
+    io: std.Io,
+    modules: anytype,
+    tree: *const Ast,
+    root: []const u8,
+    grammar: []const u8,
+) ?[]const u8 {
+    const name = Dir.path.stem(grammar);
+    var best: ?usize = null;
+    var score: ?usize = null;
+    for (modules.keys(), modules.values(), 0..) |file, module, index| {
+        if (module.import_table.map.count() == 0 or
+            !std.mem.eql(u8, Dir.path.stem(file), name)) continue;
+        if (!generatedFrom(io, file, root, grammar)) continue;
+
+        // Only multiple builds of the same grammar need import disambiguation.
+        if (score == null) {
+            const first = best orelse {
+                best = index;
+                continue;
+            };
+            score = matchingImports(tree, modules.values()[first].import_table.map);
+        }
+        const matches = matchingImports(tree, module.import_table.map);
+        if (matches > score.?) {
+            score = matches;
+            best = index;
+        } else if (matches == score.?) best = null;
+    }
+    return modules.keys()[best orelse return null];
+}
+
+fn generatedFrom(
+    io: std.Io,
+    file: []const u8,
+    root: []const u8,
+    grammar: []const u8,
+) bool {
+    const input = Dir.openFileAbsolute(io, file, .{}) catch return false;
+    defer input.close(io);
+    var buffer: [Dir.max_path_bytes + 128]u8 = undefined;
+    const n = input.readPositionalAll(io, &buffer, 0) catch return false;
+    const prefix = "//! This file is automatically generated by Zitron " ++
+        "from input grammar\n" ++
+        "//! source file \"";
+    if (!std.mem.startsWith(u8, buffer[0..n], prefix)) return false;
+    const rest = buffer[prefix.len..n];
+    const source = rest[0 .. std.mem.findScalar(u8, rest, '"') orelse return false];
+    if (Dir.path.isAbsolute(source)) return std.mem.eql(u8, source, grammar);
+    const relative = std.mem.cutPrefix(u8, source, "./") orelse source;
+    if (Dir.path.dirname(relative) == null)
+        return std.mem.eql(u8, relative, Dir.path.basename(grammar));
+    return std.mem.eql(u8, relative, std.mem.trimStart(u8, grammar[root.len..], "/\\"));
+}
+
+fn matchingImports(tree: *const Ast, imports: anytype) usize {
+    var count: usize = 0;
+    for (0..tree.nodes.len) |i| {
+        const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
+        var buffer: [2]Ast.Node.Index = undefined;
+        const args = tree.builtinCallParams(&buffer, node) orelse continue;
+        if (args.len != 1 or tree.nodeTag(args[0]) != .string_literal) continue;
+        const builtin = tree.tokenSlice(tree.nodeMainToken(node));
+        if (!std.mem.eql(u8, builtin, "@import")) continue;
+        const literal = tree.tokenSlice(tree.nodeMainToken(args[0]));
+        if (imports.contains(literal[1 .. literal.len - 1])) count += 1;
+    }
+    return count;
+}
+
+// ZLS 0.17 exposes discovery but no setter for virtual document associations.
+fn setParserModule(
+    store: *DocumentStore,
+    handle: *DocumentStore.Handle,
+    build: *DocumentStore.BuildFile,
+    root: ?[]const u8,
+) void {
+    handle.impl.lock.lockUncancelable(store.io);
+    defer handle.impl.lock.unlock(store.io);
+    const state = &handle.impl.associated_build_file;
+    if (state.* == .resolved) store.allocator.free(state.resolved.root_source_file);
+    if (handle.impl.associated_compilation_units == .resolved)
+        store.allocator.free(handle.impl.associated_compilation_units.resolved);
+    handle.impl.associated_compilation_units = .unresolved;
+    state.* = if (root) |path| .{ .resolved = .{
+        .build_file = build,
+        .root_source_file = path,
+    } } else .none;
 }
 
 /// Transfer captured outgoing ZLS messages to the caller.
@@ -238,6 +391,16 @@ pub fn drainCapturedMessages(
 /// Discard captured outgoing ZLS messages.
 pub fn discardCapturedMessages(adapter: *Adapter) void {
     adapter.capture_transport.discard();
+}
+
+fn cachePath(io: std.Io, allocator: Allocator, env: *const Environ.Map) Error!?[]u8 {
+    if (env.get("XDG_CACHE_HOME")) |path| {
+        if (Dir.path.isAbsolute(path))
+            return try Dir.path.join(allocator, &.{ path, "zitron-ls", "zls" });
+    }
+    const base = try getPath(io, allocator, env, .cache) orelse return null;
+    defer allocator.free(base);
+    return try Dir.path.join(allocator, &.{ base, "zitron-ls", "zls" });
 }
 
 fn initializeParams() InitializeParams {
@@ -392,10 +555,17 @@ const CaptureTransport = struct {
 };
 
 test "adapter initializes, syncs, requests, and closes a document" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cache = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing_allocator);
+    defer testing_allocator.free(cache);
     var env = Environ.Map.init(testing_allocator);
+    try env.put("XDG_CACHE_HOME", cache);
     try env.put("PATH", "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin");
     var adapter = try Adapter.init(std.testing.io, testing_allocator, env);
     defer adapter.deinit();
+    try std.testing.expect(adapter.config_manager.global_cache_dir != null);
+    try tmp.dir.access(std.testing.io, "zitron-ls/zls", .{});
 
     var arena_state = ArenaAllocator.init(testing_allocator);
     defer arena_state.deinit();
@@ -479,7 +649,11 @@ test "adapter initializes, syncs, requests, and closes a document" {
 }
 
 const std = @import("std");
+const Dir = std.Io.Dir;
+const Ast = std.zig.Ast;
 const upstream = @import("zls");
+const DocumentStore = upstream.DocumentStore;
+const getPath = @import("known-folders").getPath;
 const lsp = upstream.lsp;
 const types = lsp.types.flat;
 const testing_allocator = std.testing.allocator;

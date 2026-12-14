@@ -2392,6 +2392,7 @@ const Middleware = struct {
             };
             if (!consumed) middleware.allocator.free(json_message);
         }
+        try middleware.zls_library.associateParsers();
     }
 
     fn documentReady(middleware: *Middleware, zy_uri: []const u8) Error!*ZigDocument {
@@ -2534,6 +2535,8 @@ const Middleware = struct {
                 else
                     null;
                 if (refresh_kind) |kind| {
+                    if (kind == .semantic_tokens)
+                        middleware.zls_library.parsers_dirty = true;
                     log.debug("ZLS refresh request method={s}", .{zls_request.method});
                     if (middleware.refresh_context) |context| {
                         if (middleware.refresh_publisher) |publisher| publisher(
@@ -10504,6 +10507,7 @@ test "captured ZLS workspace refresh requests are published" {
     );
     defer testing_allocator.free(semantic_message);
     try std.testing.expect(!try middleware.handleZlsMessage(semantic_message));
+    try std.testing.expect(middleware.zls_library.parsers_dirty);
 
     const inlay_message = try testing_allocator.dupe(u8,
         \\{"jsonrpc":"2.0","id":"inlay","method":"workspace/inlayHint/refresh"}

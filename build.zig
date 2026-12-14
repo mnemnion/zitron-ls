@@ -52,6 +52,10 @@ pub fn build(b: *std.Build) void {
 
     lsp_zitron_mod.addImport("lsp", lsp_module);
     lsp_zitron_mod.addImport("zls", zls_module);
+    lsp_zitron_mod.addImport("known-folders", b.dependency("known_folders", .{
+        .target = target,
+        .optimize = optimize,
+    }).module("known-folders"));
     lsp_zitron_mod.addOptions("build_options", options);
     lsp_zitron_mod.addImport("dmp", muad_diff_dep.module("dmp"));
     lsp_zitron_mod.addImport("tree-sitter", tree_sitter_mod);
@@ -182,6 +186,11 @@ pub fn build(b: *std.Build) void {
     conflict_tests.step.dependOn(b.getInstallStep());
     b.step("test-conflicts", "Test asynchronous conflict diagnostics over stdio").dependOn(&conflict_tests.step);
     test_step.dependOn(&conflict_tests.step);
+
+    const parser_tests = b.addSystemCommand(&.{ python, "tools/test_parser_imports.py" });
+    parser_tests.step.dependOn(b.getInstallStep());
+    b.step("test-imports", "Test generated parser imports over stdio").dependOn(&parser_tests.step);
+    test_step.dependOn(&parser_tests.step);
 
     const format_tests_mod = b.createModule(.{
         .root_source_file = b.path("src/format_test.zig"),

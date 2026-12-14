@@ -18,6 +18,10 @@
             .url = "https://github.com/zigtools/zls/archive/refs/tags/0.17.0.tar.gz",
             .hash = "zls-0.17.0-rmm5fjYwHAAfoBoodSZ8k3NYPa8ZZG60JPlOTGFrAhTw",
         },
+        .known_folders = .{
+            .url = "https://github.com/ziglibs/known-folders/archive/6da0d0c41b78b9ed2d34fa364fcb81b5ebece6c4.tar.gz",
+            .hash = "known_folders-0.0.0-Fy-PJiDLAAB98m3uYUzatrTb2mO2fpvwx2zpSroEtfbO",
+        },
 
         .muad_diff = .{
             .url = "https://github.com/mnemnion/muad-diff/archive/refs/tags/v0.1.1.tar.gz",
@@ -39,6 +43,7 @@
         "samples",
         "src",
         "tools/test_conflict_diagnostics.py",
+        "tools/test_parser_imports.py",
         "tools/replay_client.py",
         "LICENSE",
         "README.md",
