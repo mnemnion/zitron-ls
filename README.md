@@ -38,8 +38,8 @@ getting `zitron-ls` stood up.
 
 ### Prerequisites
 
-- Zig 0.16.x
-- `zitron` on the `$PATH`: `zitron -v` should say at least `0.3.0`.
+- Zig 0.17.x
+- `zitron` on the `$PATH`: `zitron -v` should say at least `0.3.3`.
 
 
 ### Build
