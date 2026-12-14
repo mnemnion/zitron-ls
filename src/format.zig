@@ -110,6 +110,10 @@ const Item = struct {
     job: ?*ZigCode.Job = null,
     block: bool = false,
     raw_code: []const u8 = "",
+    is_impl: bool = false,
+    impl_width: u8 = 0,
+    code_width: u8 = 0,
+    code_spaces: u8 = 1,
     boundary: Break = .none,
     long_comment: bool = false,
     opening_comment: bool = false,
@@ -337,6 +341,7 @@ const Document = struct {
                     ),
                 },
             );
+            item.is_impl = true;
         } else item.text = try normalize(
             document.allocator,
             prefix,
@@ -505,8 +510,15 @@ const Document = struct {
                         document.allocator,
                         body,
                     );
-                    item.block = line == null or
-                        width(item.text) + 5 + width(line.?) > 100;
+                    if (line) |code| {
+                        const prefix_width = width(item.text);
+                        const code_width = width(code) + 4;
+                        item.block = prefix_width + 1 + code_width > 100;
+                        if (item.is_impl and !item.block) {
+                            item.impl_width = @intCast(prefix_width);
+                            item.code_width = @intCast(code_width);
+                        }
+                    } else item.block = true;
                     item.raw_code = if (item.block) text else try std.fmt.allocPrint(
                         document.allocator,
                         "{{ {s} }}",
@@ -525,7 +537,27 @@ const Document = struct {
         try document.dittosAndBoundaries();
     }
 
+    fn alignImplRun(items: []Item) usize {
+        var column = items[0].impl_width + 1;
+        var end: usize = 1;
+        while (end < items.len) : (end += 1) {
+            const item = &items[end];
+            if (item.blanks >= 2) break;
+            if (item.kind == .comment and !item.long_comment) continue;
+            if (item.impl_width == 0) break;
+            column = @max(column, item.impl_width + 1);
+        }
+        for (items[0..end]) |*item| {
+            if (item.impl_width == 0 or item.impl_width + 1 == column) continue;
+            const comment = if (item.comment_width == 0) 0 else item.comment_width + 2;
+            if (column + item.code_width + comment <= 100)
+                item.code_spaces = column - item.impl_width;
+        }
+        return end;
+    }
+
     fn dittosAndBoundaries(document: *Document) OOM!void {
+        var impl_end: usize = 0;
         var previous_rule: ?usize = null;
         var head: ?usize = null;
         var ditto_mode: ?bool = null;
@@ -537,6 +569,8 @@ const Document = struct {
         var last_category: ?Kind = null;
         var comment_start: ?usize = null;
         for (document.items.items, 0..) |*item, index| {
+            if (index >= impl_end and item.impl_width != 0)
+                impl_end = index + alignImplRun(document.items.items[index..]);
             if (item.kind == .comment) {
                 if (comment_start == null) comment_start = index;
                 saw_comment = true;
@@ -1568,7 +1602,7 @@ const Document = struct {
             } else if (item.kind == .directive) {
                 try output.appendSlice(allocator, item.text);
                 if (item.raw_code.len != 0) {
-                    try output.append(allocator, ' ');
+                    try spaces(allocator, &output, item.code_spaces);
                     if (item.block and item.job != null and item.job.?.result != null) {
                         try emitBlock(
                             allocator,

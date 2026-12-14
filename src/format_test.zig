@@ -79,6 +79,48 @@ test "format directives comments and token class majority" {
     );
 }
 
+test "format inline impl runs span comments and single blanks" {
+    try golden(
+        \\%impl @on_comment_zezt() {try printer.reduce("zezt",2);}
+        \\%impl @on_zezt(;) {try printer.reduce("zezt",1);}
+        \\// %impl @null_parts()      { try printer.reduce("parts", 0); }
+        \\%impl @part_pattern() {try printer.reduce("part",1);}
+        \\
+        \\%impl @alt() {try printer.reduce("particles",3);}
+        \\
+    ,
+        \\%impl @on_comment_zezt() { try printer.reduce("zezt", 2); }
+        \\%impl @on_zezt()         { try printer.reduce("zezt", 1); }
+        \\// %impl @null_parts()      { try printer.reduce("parts", 0); }
+        \\%impl @part_pattern()    { try printer.reduce("part", 1); }
+        \\
+        \\%impl @alt()             { try printer.reduce("particles", 3); }
+        \\
+    );
+}
+
+test "format inline impl runs stop at blocks, other directives and double blanks" {
+    try golden(
+        "%impl @a() {x();}\n%impl @bb() {y();}\n" ++
+            "%impl @long_block() {\nz();\n}\n%impl @c() {x();}\n" ++
+            "%name Parser\n%impl @longer() {y();}\n\n\n%impl @d() {z();}\n",
+        "%impl @a()  { x(); }\n%impl @bb() { y(); }\n" ++
+            "%impl @long_block() {\n    z();\n}\n\n%impl @c() { x(); }\n" ++
+            "%name Parser\n%impl @longer() { y(); }\n\n\n%impl @d() { z(); }\n",
+    );
+}
+
+test "format inline impl padding respects the line limit" {
+    const code = "{ " ++ @as([81]u8, @splat('x')) ++ "(); }";
+    const commented = "{ " ++ @as([76]u8, @splat('y')) ++ "(); }  // c";
+    try golden(
+        "%impl @a() " ++ code ++ "\n%impl @b() " ++ commented ++ "\n" ++
+            "%impl @cc() { f(); }\n",
+        "%impl @a()  " ++ code ++ "\n%impl @b() " ++ commented ++ "\n" ++
+            "%impl @cc() { f(); }\n",
+    );
+}
+
 test "format standalone comments restart ditto spelling as specified" {
     try golden(
         "foo ::= A.\n `` B.\n//one\n//two\n `` C.\n `` D.\n",
