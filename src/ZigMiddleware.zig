@@ -2287,69 +2287,6 @@ const Middleware = struct {
         return try middleware.storeSemanticTokensSnapshotOwned(zy_uri, owned_zy_data);
     }
 
-    fn aliasCodeBlockRenameEdits(
-        middleware: *Middleware,
-        arena: Allocator,
-        zy_uri: []const u8,
-        alias_name: []const u8,
-        new_name: []const u8,
-        zy_ranges: []const TsRange,
-        offset_encoding: Encoding,
-    ) Error!?[]const TextEdit {
-        const start = logStart(middleware.io);
-        log.debug("Zig alias rename <- uri={s} ranges={} alias_len={} new_name_len={}", .{
-            zy_uri,
-            zy_ranges.len,
-            alias_name.len,
-            new_name.len,
-        });
-        const doc = try middleware.documentReady(zy_uri);
-        var edits: ArrayList(TextEdit) = .empty;
-        errdefer edits.deinit(arena);
-        var seen_starts: AutoHashMapUnmanaged(usize, void) = .empty;
-        defer seen_starts.deinit(arena);
-
-        for (zy_ranges) |zy_range| {
-            const span_index = doc.code_map.indexForZyRange(zy_range) orelse {
-                log.debug("Zig alias rename -> uri={s} " ++
-                    "result=null reason=unmapped_zy_range elapsed_ns={}", .{
-                    zy_uri,
-                    elapsedNs(middleware.io, start),
-                });
-                return null;
-            };
-            const translator = try doc.code_map.spanTranslator(
-                middleware.allocator,
-                doc.version,
-                doc.zy_text,
-                doc.zig_text,
-                span_index,
-            );
-
-            try appendAliasRenameEditsFromDiff(
-                arena,
-                &edits,
-                &seen_starts,
-                doc.zy_text,
-                zy_range,
-                doc.zig_text,
-                doc.code_map.zig_span.items[span_index].zig_range,
-                translator.diffEdits(),
-                alias_name,
-                new_name,
-                offset_encoding,
-            );
-        }
-
-        const result = try edits.toOwnedSlice(arena);
-        log.debug("Zig alias rename -> uri={s} edit_count={} elapsed_ns={}", .{
-            zy_uri,
-            result.len,
-            elapsedNs(middleware.io, start),
-        });
-        return result;
-    }
-
     fn request(
         middleware: *Middleware,
         arena: Allocator,
@@ -3222,32 +3159,6 @@ pub fn forwardRename(
         .disabled => null,
         .enabled => |mware| mware.forwardRename(arena, zy_uri, params) catch |err| {
             try suppressForwardRequestFailure("rename", zy_uri, err);
-            return null;
-        },
-    };
-}
-
-/// Collect rename edits for aliases used in embedded Zig code.
-pub fn aliasCodeBlockRenameEdits(
-    middleware: *ZigMiddleware,
-    arena: Allocator,
-    zy_uri: []const u8,
-    alias_name: []const u8,
-    new_name: []const u8,
-    zy_ranges: []const TsRange,
-    offset_encoding: Encoding,
-) Error!?[]const TextEdit {
-    return switch (middleware.mode) {
-        .disabled => &.{},
-        .enabled => |mware| mware.aliasCodeBlockRenameEdits(
-            arena,
-            zy_uri,
-            alias_name,
-            new_name,
-            zy_ranges,
-            offset_encoding,
-        ) catch |err| {
-            try suppressForwardRequestFailure("aliasRename", zy_uri, err);
             return null;
         },
     };
@@ -4180,17 +4091,6 @@ pub const CodeMap = struct {
     /// that multi-line ranges stay coalesced instead of becoming per-line nodes.
     fn len(map: *const CodeMap) usize {
         return map.zig_span.items.len;
-    }
-
-    fn indexForZyRange(map: *const CodeMap, range: TsRange) ?usize {
-        for (map.zy_range.items, 0..) |candidate, index| {
-            if (candidate.start_byte == range.start_byte and
-                candidate.end_byte == range.end_byte)
-            {
-                return index;
-            }
-        }
-        return null;
     }
 
     /// Finds a zig-order span containing a zig line.
@@ -5492,220 +5392,11 @@ fn rangeFromByteRange(text: []const u8, start: usize, end: usize) Range {
     };
 }
 
-fn appendAliasRenameEditsFromDiff(
-    arena: Allocator,
-    edits: *ArrayList(TextEdit),
-    seen_starts: *AutoHashMapUnmanaged(usize, void),
-    zy_text: []const u8,
-    zy_range: TsRange,
-    zig_text: []const u8,
-    zig_range: CodeMap.ByteRange,
-    diff_edits: []const Edit,
-    alias_name: []const u8,
-    new_name: []const u8,
-    offset_encoding: Encoding,
-) OOM!void {
-    var zy_cursor: usize = 0;
-    var zig_cursor: usize = 0;
-    for (diff_edits) |edit| {
-        switch (edit.operation) {
-            .equal => {
-                try appendAliasRenameEditsFromEqual(
-                    arena,
-                    edits,
-                    seen_starts,
-                    zy_text,
-                    @as(usize, zy_range.start_byte) + zy_cursor,
-                    zig_text,
-                    zig_range.start + zig_cursor,
-                    edit.text,
-                    alias_name,
-                    new_name,
-                    offset_encoding,
-                );
-                zy_cursor += edit.text.len;
-                zig_cursor += edit.text.len;
-            },
-            .insert => zig_cursor += edit.text.len,
-            .delete => {
-                try appendAliasRenameEditsFromDelete(
-                    arena,
-                    edits,
-                    seen_starts,
-                    zy_text,
-                    @as(usize, zy_range.start_byte) + zy_cursor,
-                    edit.text,
-                    alias_name,
-                    new_name,
-                    offset_encoding,
-                );
-                zy_cursor += edit.text.len;
-            },
-        }
-    }
-}
-
-fn appendAliasRenameEditsFromEqual(
-    arena: Allocator,
-    edits: *ArrayList(TextEdit),
-    seen_starts: *AutoHashMapUnmanaged(usize, void),
-    zy_text: []const u8,
-    zy_start: usize,
-    zig_text: []const u8,
-    zig_start: usize,
-    equal_text: []const u8,
-    alias_name: []const u8,
-    new_name: []const u8,
-    offset_encoding: Encoding,
-) OOM!void {
-    // TODO: Drop this when alias rename uses token-based diffing instead of string
-    // diffing.
-    var index: usize = 0;
-    while (index < equal_text.len) : (index += 1) {
-        const zy_absolute = zy_start + index;
-        const zig_absolute = zig_start + index;
-        if (equal_text[index] == '@' and
-            std.mem.startsWith(u8, equal_text[index + 1 ..], alias_name) and
-            isAliasBoundary(zy_text, zy_absolute + 1, alias_name.len) and
-            !isAliasBoundary(zig_text, zig_absolute + 1, alias_name.len))
-        {
-            try appendAliasCodeEdit(
-                arena,
-                edits,
-                seen_starts,
-                zy_text,
-                zy_absolute,
-                zy_absolute + 1 + alias_name.len,
-                try std.fmt.allocPrint(arena, "@{s}", .{new_name}),
-                offset_encoding,
-            );
-            index += alias_name.len;
-            continue;
-        }
-
-        if (std.mem.startsWith(u8, equal_text[index..], alias_name) and
-            isAliasBoundary(zy_text, zy_absolute, alias_name.len) and
-            !isAliasBoundary(zig_text, zig_absolute, alias_name.len))
-        {
-            try appendAliasCodeEdit(
-                arena,
-                edits,
-                seen_starts,
-                zy_text,
-                zy_absolute,
-                zy_absolute + alias_name.len,
-                new_name,
-                offset_encoding,
-            );
-            index += alias_name.len - 1;
-        }
-    }
-}
-
-fn appendAliasRenameEditsFromDelete(
-    arena: Allocator,
-    edits: *ArrayList(TextEdit),
-    seen_starts: *AutoHashMapUnmanaged(usize, void),
-    zy_text: []const u8,
-    delete_start: usize,
-    deleted_text: []const u8,
-    alias_name: []const u8,
-    new_name: []const u8,
-    offset_encoding: Encoding,
-) OOM!void {
-    var index: usize = 0;
-    while (index < deleted_text.len) : (index += 1) {
-        const absolute = delete_start + index;
-        if (deleted_text[index] == '@' and
-            std.mem.startsWith(u8, deleted_text[index + 1 ..], alias_name) and
-            isAliasBoundary(zy_text, absolute + 1, alias_name.len))
-        {
-            try appendAliasCodeEdit(
-                arena,
-                edits,
-                seen_starts,
-                zy_text,
-                absolute,
-                absolute + 1 + alias_name.len,
-                try std.fmt.allocPrint(arena, "@{s}", .{new_name}),
-                offset_encoding,
-            );
-            index += alias_name.len;
-            continue;
-        }
-
-        if (std.mem.startsWith(u8, deleted_text[index..], alias_name) and
-            isAliasBoundary(zy_text, absolute, alias_name.len))
-        {
-            try appendAliasCodeEdit(
-                arena,
-                edits,
-                seen_starts,
-                zy_text,
-                absolute,
-                absolute + alias_name.len,
-                new_name,
-                offset_encoding,
-            );
-            index += alias_name.len - 1;
-        }
-    }
-}
-
-fn appendAliasCodeEdit(
-    arena: Allocator,
-    edits: *ArrayList(TextEdit),
-    seen_starts: *AutoHashMapUnmanaged(usize, void),
-    zy_text: []const u8,
-    start: usize,
-    end: usize,
-    new_text: []const u8,
-    offset_encoding: Encoding,
-) OOM!void {
-    const gop = try seen_starts.getOrPut(arena, start);
-    if (gop.found_existing) return;
-
-    try edits.append(arena, .{
-        .range = lsp.offsets.locToRange(zy_text, .{
-            .start = start,
-            .end = end,
-        }, offset_encoding),
-        .newText = new_text,
-    });
-}
-
-fn isAliasBoundary(zy_text: []const u8, start: usize, len: usize) bool {
-    if (start > 0 and isAliasByte(zy_text[start - 1])) return false;
-    const end = start + len;
-    return end >= zy_text.len or !isAliasByte(zy_text[end]);
-}
-
-fn isAliasByte(byte: u8) bool {
-    return std.ascii.isAlphanumeric(byte) or byte == '_';
-}
-
 /// A generated Zig code range and its original grammar location.
 const ZigCodeSpan = struct {
     range: TsRange,
     fast_column_mapping: bool,
 };
-
-fn zigCodeSpanForLine(zy_text: []const u8, zy_root: Node, line: u32) ?ZigCodeSpan {
-    const line_start: Point = .{ .row = line, .column = 0 };
-    var node = zy_root.descendantForPointRange(
-        line_start,
-        lineEndPoint(zy_root, line),
-    ) orelse return null;
-    if (std.mem.eql(u8, node.kind(), "zig_code")) return zigCodeSpan(zy_text, node);
-
-    while (true) {
-        const zig_code = descendantOfKindOnLine(node, "zig_code", line) orelse {
-            node = node.parent() orelse return null;
-            continue;
-        };
-        return zigCodeSpan(zy_text, zig_code);
-    }
-}
 
 fn zigCodeSpan(zy_text: []const u8, zig_code: Node) ZigCodeSpan {
     return .{
@@ -5744,33 +5435,6 @@ fn isDirectiveNameNode(node: Node) bool {
         std.mem.eql(u8, kind, "token_directive_name") or
         std.mem.eql(u8, kind, "bad_directive_name") or
         std.mem.eql(u8, kind, "impl_name");
-}
-
-fn lineEndPoint(zy_root: Node, line: u32) Point {
-    const zy_end = zy_root.endPoint();
-    if (zy_end.row == line) return zy_end;
-    return .{ .row = line, .column = std.math.maxInt(u32) };
-}
-
-fn descendantOfKindOnLine(node: Node, kind: []const u8, line: u32) ?Node {
-    var cursor = node.walk();
-    defer cursor.destroy();
-
-    while (true) {
-        const current = cursor.node();
-        if (nodeContainsLine(current, line)) {
-            if (std.mem.eql(u8, current.kind(), kind)) return current;
-            if (cursor.gotoFirstChild()) continue;
-        }
-
-        while (!cursor.gotoNextSibling()) {
-            if (!cursor.gotoParent()) return null;
-        }
-    }
-}
-
-fn nodeContainsLine(node: Node, line: u32) bool {
-    return node.startPoint().row <= line and line <= node.endPoint().row;
 }
 
 /// Parsed form of a zig `// #line N path` marker. Zitron emits these
@@ -8001,106 +7665,10 @@ test "code map reports optimized-away code blocks as unmapped" {
         \\    yygotominor.yy0 = yymsp[0].minor.yy42;
     ;
 
-    const tree = try parseZitronTreeForTest(zy);
-    defer tree.destroy();
     var map = try parseCodeMapForTest(zy, zig, "zy.zy");
     defer map.deinit(testing_allocator);
-
-    const mapped_range = (zigCodeSpanForLine(zy, tree.rootNode(), 1) orelse
-        return error.UnexpectedCodeMap).range;
-    const unmapped_range = (zigCodeSpanForLine(zy, tree.rootNode(), 4) orelse
-        return error.UnexpectedCodeMap).range;
-    try std.testing.expect(map.indexForZyRange(mapped_range) != null);
-    try expectEqual(@as(?usize, null), map.indexForZyRange(unmapped_range));
-}
-
-test "alias code block rename refuses unmapped zy blocks" {
-    const zy =
-        \\%impl @first(A) {
-        \\    A = B;
-        \\}
-        \\%impl @second(B) {
-        \\    B = C;
-        \\}
-    ;
-    const zig =
-        \\// #line 1 zy.zy
-        \\    yygotominor.yy0 = yymsp[0].minor.yy42;
-    ;
-    const uri = "file:///zy.zy";
-
-    const tree = try parseZitronTreeForTest(zy);
-    defer tree.destroy();
-    const mapped_range = (zigCodeSpanForLine(zy, tree.rootNode(), 1) orelse
-        return error.UnexpectedCodeMap).range;
-    const unmapped_range = (zigCodeSpanForLine(zy, tree.rootNode(), 4) orelse
-        return error.UnexpectedCodeMap).range;
-    var map = try parseCodeMapForTest(zy, zig, "zy.zy");
-    errdefer map.deinit(testing_allocator);
-
-    var middleware: Middleware = .{
-        .allocator = testing_allocator,
-        .io = Options.debug_io,
-        .diagnostics_context = null,
-        .diagnostics_publisher = null,
-        .documents_mutex = .init,
-        .documents = .empty,
-        .zls_mutex = .init,
-        .zls_library = undefined,
-        .zls_completion_triggers = &.{},
-        .next_generation_id = 1,
-    };
-    const key = try testing_allocator.dupe(u8, uri);
-    errdefer testing_allocator.free(key);
-    try middleware.documents.put(testing_allocator, key, .{
-        .current = .{
-            .generation_id = 1,
-            .zy_uri = try testing_allocator.dupe(u8, uri),
-            .zy_path = try testing_allocator.dupe(u8, "zy.zy"),
-            .zy_text = try testing_allocator.dupe(u8, zy),
-            .zig_uri = try zigUriForZyUri(testing_allocator, uri),
-            .zig_text = try testing_allocator.dupe(u8, zig),
-            .code_map = map,
-            .generation_error = null,
-            .grammar_diagnostics = &.{},
-            .zls_diagnostics = &.{},
-            .zls_diagnostics_version = null,
-            .version = 1,
-        },
-        .latest_requested_version = 1,
-        .in_flight_version = null,
-        .opened = false,
-        .zls_synced_generation_id = null,
-        .code_map_spare = .empty,
-        .semantic_tokens_current = null,
-        .semantic_tokens = .empty,
-        .next_semantic_tokens_result_id = 1,
-    });
-    errdefer {
-        const removed = middleware.documents.fetchRemove(uri).?;
-        testing_allocator.free(removed.key);
-        var state = removed.value;
-        state.deinit(testing_allocator);
-        middleware.documents.deinit(testing_allocator);
-    }
-
-    var arena_state = ArenaAllocator.init(testing_allocator);
-    defer arena_state.deinit();
-    const edits = try middleware.aliasCodeBlockRenameEdits(
-        arena_state.allocator(),
-        uri,
-        "A",
-        "Alias",
-        &.{ mapped_range, unmapped_range },
-        .@"utf-8",
-    );
-    try expectEqual(@as(?[]const TextEdit, null), edits);
-
-    const removed = middleware.documents.fetchRemove(uri).?;
-    testing_allocator.free(removed.key);
-    var doc = removed.value;
-    doc.deinit(testing_allocator);
-    middleware.documents.deinit(testing_allocator);
+    try std.testing.expect(map.findZy(0) != null);
+    try std.testing.expect(map.findZy(4) == null);
 }
 
 test "ZLS initialize advertises snippet completion support" {
@@ -8869,120 +8437,6 @@ test "request span translator maps zig alias boundary points" {
 
     try expectEqual(@as(usize, 1), translated.len);
     try expectEqual(zy_position, translated[0].position);
-}
-
-test "alias code block rename edits come from zy-side deletes" {
-    const zy =
-        \\statement_list(A) ::= statement(X).   { A = pik_elist_append(p, @X, local_X); }
-    ;
-    const zig =
-        \\// #line 1 zy.zy
-        \\ yygotominor.yy0 = pik_elist_append(p, yymsp[0].minor.yy42, local_X);
-    ;
-
-    var map = try parseCodeMapForTest(zy, zig, "zy.zy");
-    defer map.deinit(testing_allocator);
-    var arena_state = ArenaAllocator.init(testing_allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    const zy_range = map.zy_range.items[0];
-    const zig_range = map.zig_span.items[0].zig_range;
-    var differ: Differ = .default;
-    var difference = try differ.diff(
-        testing_allocator,
-        zy[zy_range.start_byte..zy_range.end_byte],
-        zig[zig_range.start..zig_range.end],
-    );
-    defer difference.deinit(testing_allocator);
-
-    var edits: ArrayList(TextEdit) = .empty;
-    defer edits.deinit(arena);
-    var seen_starts: AutoHashMapUnmanaged(usize, void) = .empty;
-    defer seen_starts.deinit(arena);
-    try appendAliasRenameEditsFromDiff(
-        arena,
-        &edits,
-        &seen_starts,
-        zy,
-        zy_range,
-        zig,
-        zig_range,
-        difference.edits.items,
-        "X",
-        "Item",
-        .@"utf-8",
-    );
-
-    try expectEqual(@as(usize, 1), edits.items.len);
-    try expectEqualStrings(
-        "@X",
-        lsp.offsets.rangeToSlice(
-            zy,
-            edits.items[0].range,
-            .@"utf-8",
-        ),
-    );
-    try expectEqualStrings("@Item", edits.items[0].newText);
-}
-
-test "alias code block rename catches lhs aliases matched inside zig types" {
-    const zy =
-        \\form(F) ::= list(L).   { F = L; // F-overwrites-L }
-    ;
-    const zig =
-        \\// #line 1 zy.zy
-        \\ (yymsp - 1)[1].minor.@"?Form" = (yymsp - 1)[1].minor.@"Form"; // F-overwrites-L
-    ;
-
-    var map = try parseCodeMapForTest(zy, zig, "zy.zy");
-    defer map.deinit(testing_allocator);
-    var arena_state = ArenaAllocator.init(testing_allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    const zy_range = map.zy_range.items[0];
-    const zig_range = map.zig_span.items[0].zig_range;
-    var differ: Differ = .default;
-    var difference = try differ.diff(
-        testing_allocator,
-        zy[zy_range.start_byte..zy_range.end_byte],
-        zig[zig_range.start..zig_range.end],
-    );
-    defer difference.deinit(testing_allocator);
-
-    var edits: ArrayList(TextEdit) = .empty;
-    defer edits.deinit(arena);
-    var seen_starts: AutoHashMapUnmanaged(usize, void) = .empty;
-    defer seen_starts.deinit(arena);
-    try appendAliasRenameEditsFromDiff(
-        arena,
-        &edits,
-        &seen_starts,
-        zy,
-        zy_range,
-        zig,
-        zig_range,
-        difference.edits.items,
-        "F",
-        "FormValue",
-        .@"utf-8",
-    );
-
-    try expectEqual(@as(usize, 1), edits.items.len);
-    try expectEqualStrings(
-        "F",
-        lsp.offsets.rangeToSlice(
-            zy,
-            edits.items[0].range,
-            .@"utf-8",
-        ),
-    );
-    try expectEqualStrings("FormValue", edits.items[0].newText);
-    try expectEqual(
-        std.mem.indexOf(u8, zy, "F =").?,
-        lsp.offsets.positionToIndex(zy, edits.items[0].range.start, .@"utf-8"),
-    );
 }
 
 test "request span translator handles zig line directive after action" {
@@ -11556,7 +11010,6 @@ const ArrayListUnmanaged = std.ArrayListUnmanaged;
 const Environ = std.process.Environ;
 const Order = std.math.Order;
 const WorkspaceEdit = types.WorkspaceEdit;
-const Point = ts.Point;
 const Definition = lsp.types.Definition;
 const DefinitionLink = types.DefinitionLink;
 const LspDefinition = types.Definition;

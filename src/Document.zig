@@ -307,12 +307,11 @@ pub fn hoverDirectiveForSymbol(document: Document, symbol: SemanticSymbol) ?[]co
 /// Resolves the best renameable grammar-side symbol at the requested position.
 pub fn renameSymbolAtPosition(
     document: Document,
-    rename_query: *const Query,
+    arena: Allocator,
     tags_query: *const Query,
     offset_encoding: Encoding,
     position: Position,
-) ?RenameSymbol {
-    _ = rename_query;
+) OOM!?RenameSymbol {
     const source_index = lsp.offsets.positionToIndex(
         document.source,
         position,
@@ -320,12 +319,11 @@ pub fn renameSymbolAtPosition(
     );
     const point = tsPointFromIndex(document.source, source_index);
     const root = document.tree.rootNode();
-    const raw_node = root.descendantForPointRange(point, point) orelse return null;
-    if (containsUnsupportedCode(raw_node)) return null;
     const node = root.namedDescendantForPointRange(point, point) orelse return null;
-    if (containsUnsupportedCode(node)) return null;
-
-    const name_node = renameNodeContainingIndex(node, source_index) orelse return null;
+    const name_node = if (std.mem.eql(u8, node.kind(), "zig_code"))
+        (try codeAliasAt(document.source, node, source_index, arena)) orelse return null
+    else
+        renameNodeContainingIndex(node, source_index) orelse return null;
     var kind = renameKindForNode(name_node) orelse return null;
     const symbol_name = normalizeSymbolName(sliceForNode(document.source, name_node));
     if (kind == .nonterminal and
@@ -755,6 +753,10 @@ pub fn renameEdits(
         return try aliasRenameEdits(document, arena, symbol, new_name, offset_encoding);
     }
 
+    // The leading @ is action syntax. Leave it in the document even if the client supplies it.
+    const is_action = symbol.kind == .action;
+    const replacement = if (is_action) std.mem.trimStart(u8, new_name, "@") else new_name;
+
     var edits: ArrayList(TextEdit) = .empty;
     var seen_starts: AutoHashMapUnmanaged(usize, void) = .empty;
     defer seen_starts.deinit(arena);
@@ -778,116 +780,12 @@ pub fn renameEdits(
         if (gop.found_existing) continue;
 
         try edits.append(arena, .{
-            .range = renameRangeFromNode(
-                document.source,
-                candidate.name_node,
-                offset_encoding,
-            ),
-            .newText = new_name,
+            .range = lsp.offsets.locToRange(document.source, .{
+                .start = start + @intFromBool(is_action),
+                .end = start + candidate.symbol_name.len,
+            }, offset_encoding),
+            .newText = replacement,
         });
-    }
-
-    return try edits.toOwnedSlice(arena);
-}
-
-/// Returns the embedded Zig code ranges that belong to the selected alias rename.
-pub fn aliasCodeBlockRangesForRename(
-    document: Document,
-    arena: Allocator,
-    symbol: RenameSymbol,
-) OOM![]const TsRange {
-    if (symbol.kind != .alias) return &.{};
-
-    var scope: AliasRenameScope = .empty;
-    defer scope.deinit(arena);
-    try scope.initForSymbol(arena, document.source, symbol.name_node);
-
-    var ranges: ArrayList(TsRange) = .empty;
-    errdefer ranges.deinit(arena);
-    var seen_starts: AutoHashMapUnmanaged(usize, void) = .empty;
-    defer seen_starts.deinit(arena);
-
-    try collectAliasCodeBlockRanges(
-        document.source,
-        &scope,
-        arena,
-        &ranges,
-        &seen_starts,
-    );
-    return try ranges.toOwnedSlice(arena);
-}
-
-/// Builds text edits for alias-overwrite marker comments in scoped code blocks.
-pub fn aliasMagicCommentEditsForRename(
-    document: Document,
-    arena: Allocator,
-    symbol: RenameSymbol,
-    new_name: []const u8,
-    offset_encoding: Encoding,
-) OOM![]const TextEdit {
-    if (symbol.kind != .alias) return &.{};
-
-    var scope: AliasRenameScope = .empty;
-    defer scope.deinit(arena);
-    try scope.initForSymbol(arena, document.source, symbol.name_node);
-
-    var pairs: ArrayList(MagicCommentPair) = .empty;
-    errdefer pairs.deinit(arena);
-    try collectMagicCommentPairs(
-        document.source,
-        &scope,
-        symbol.symbol_name,
-        arena,
-        &pairs,
-    );
-    if (pairs.items.len == 0) return &.{};
-
-    const code_ranges = try document.aliasCodeBlockRangesForRename(arena, symbol);
-    var edits: ArrayList(TextEdit) = .empty;
-    errdefer edits.deinit(arena);
-    var seen_starts: AutoHashMapUnmanaged(usize, void) = .empty;
-    defer seen_starts.deinit(arena);
-
-    for (pairs.items) |pair| {
-        const old_comment = try std.fmt.allocPrint(arena, "// {s}-overwrites-{s}\n", .{
-            pair.lhs_alias,
-            pair.rhs_alias,
-        });
-        const new_comment = try std.fmt.allocPrint(arena, "// {s}-overwrites-{s}\n", .{
-            if (std.mem.eql(
-                u8,
-                pair.lhs_alias,
-                symbol.symbol_name,
-            )) new_name else pair.lhs_alias,
-            if (std.mem.eql(
-                u8,
-                pair.rhs_alias,
-                symbol.symbol_name,
-            )) new_name else pair.rhs_alias,
-        });
-
-        for (code_ranges) |range| {
-            var cursor: usize = range.start_byte;
-            while (std.mem.indexOf(
-                u8,
-                document.source[cursor..range.end_byte],
-                old_comment,
-            )) |relative| {
-                const start = cursor + relative;
-                const end = start + old_comment.len;
-                const gop = try seen_starts.getOrPut(arena, start);
-                if (!gop.found_existing) {
-                    try edits.append(arena, .{
-                        .range = lsp.offsets.locToRange(document.source, .{
-                            .start = start,
-                            .end = end,
-                        }, offset_encoding),
-                        .newText = new_comment,
-                    });
-                }
-                cursor = end;
-            }
-        }
     }
 
     return try edits.toOwnedSlice(arena);
@@ -1235,6 +1133,36 @@ fn documentSymbolDetail(kind: SemanticKind) []const u8 {
     };
 }
 
+/// Resolve a use in an action body to the grammar alias that owns its scope.
+fn codeAliasAt(source: []const u8, code: Node, index: usize, arena: Allocator) OOM!?Node {
+    const rule = containingRule(code);
+    const owner = rule orelse blk: {
+        const directive = ancestorOfKind(code, "directive") orelse return null;
+        if (!hasDirectChildOfKind(directive, "impl_name")) return null;
+        break :blk firstNamedChildOfKind(directive, "named_action") orelse return null;
+    };
+    const loc = (try codeIdentifierAt(source, code, index, arena)) orelse return null;
+    const name = source[loc.start..loc.end];
+    if (rule) |r| {
+        if (masterRuleForDittoRun(r)) |master| {
+            if (lhsAliasForRule(master)) |lhs| {
+                if (std.mem.eql(u8, name, sliceForNode(source, lhs))) return lhs;
+            }
+        }
+    }
+    const aliases = if (rule != null)
+        firstNamedChildOfKind(owner, "rhs") orelse return null
+    else
+        owner;
+    var i: u32 = 0;
+    while (i < aliases.namedChildCount()) : (i += 1) {
+        const child = aliases.namedChild(i).?;
+        if (std.mem.eql(u8, child.kind(), "rule_alias") and
+            std.mem.eql(u8, name, sliceForNode(source, child))) return child;
+    }
+    return null;
+}
+
 fn codeIdentifierAt(
     source: []const u8,
     code: Node,
@@ -1249,9 +1177,9 @@ fn codeIdentifierAt(
         const token = tokenizer.next();
         if (token.tag == .eof or token.loc.start > offset) return null;
         if (token.loc.start <= offset and offset < token.loc.end) {
-            if (token.tag != .identifier) return null;
+            if (token.tag != .identifier and token.tag != .builtin) return null;
             return .{
-                .start = code.startByte() + token.loc.start,
+                .start = code.startByte() + token.loc.start + @intFromBool(token.tag == .builtin),
                 .end = code.startByte() + token.loc.end,
             };
         }
@@ -1968,7 +1896,6 @@ const AliasRenameScope = struct {
         if (ancestorOfKind(alias_node, "named_action")) |action| {
             if (actionNameForNamedAction(source, action)) |action_name| {
                 try scope.addActionName(allocator, action_name);
-                try collectRulesForAction(source, root, action_name, allocator, scope);
                 if (isFirstActionAlias(action, alias_node)) {
                     try collectDittoRunsForAction(
                         allocator,
@@ -2035,14 +1962,6 @@ const AliasRenameScope = struct {
         if (containsSlice(scope.action_names.items, action_name)) return;
         try scope.action_names.append(allocator, action_name);
     }
-
-    fn hasRule(scope: *const AliasRenameScope, rule: Node) bool {
-        return scope.rule_starts.contains(rule.startByte());
-    }
-
-    fn hasActionName(scope: *const AliasRenameScope, action_name: []const u8) bool {
-        return containsSlice(scope.action_names.items, action_name);
-    }
 };
 
 fn aliasRenameEdits(
@@ -2056,129 +1975,109 @@ fn aliasRenameEdits(
     defer scope.deinit(arena);
     try scope.initForSymbol(arena, document.source, symbol.name_node);
 
-    var edits: ArrayList(TextEdit) = .empty;
-    errdefer edits.deinit(arena);
-    var seen_starts: AutoHashMapUnmanaged(usize, void) = .empty;
-    defer seen_starts.deinit(arena);
-
-    for (scope.rules.items) |rule| {
-        try collectAliasRenameEdits(
-            rule,
-            document.source,
-            symbol.symbol_name,
-            new_name,
-            arena,
-            &edits,
-            &seen_starts,
-            offset_encoding,
-        );
-    }
-    for (scope.impl_directives.items) |directive| {
-        try collectAliasRenameEdits(
-            directive,
-            document.source,
-            symbol.symbol_name,
-            new_name,
-            arena,
-            &edits,
-            &seen_starts,
-            offset_encoding,
-        );
-    }
-    return try edits.toOwnedSlice(arena);
+    var rename: AliasRename = .{
+        .arena = arena,
+        .source = document.source,
+        .old = symbol.symbol_name,
+        .new = new_name,
+        .encoding = offset_encoding,
+    };
+    errdefer rename.edits.deinit(arena);
+    // The scope deduplicates owners, including those omitted from generated Zig.
+    for (scope.rules.items) |rule| try rename.collect(rule);
+    for (scope.impl_directives.items) |directive| try rename.collect(directive);
+    return try rename.edits.toOwnedSlice(arena);
 }
 
-fn collectAliasRenameEdits(
-    node: Node,
-    source: []const u8,
-    alias_name: []const u8,
-    new_name: []const u8,
+const AliasRename = struct {
     arena: Allocator,
-    edits: *ArrayList(TextEdit),
-    seen_starts: *AutoHashMapUnmanaged(usize, void),
-    offset_encoding: Encoding,
-) OOM!void {
-    if (std.mem.eql(u8, node.kind(), "rule_alias") and
-        std.mem.eql(u8, sliceForNode(source, node), alias_name))
-    {
-        try appendRenameEdit(
-            source,
-            node,
-            new_name,
-            arena,
-            edits,
-            seen_starts,
-            offset_encoding,
-        );
+    source: []const u8,
+    old: []const u8,
+    new: []const u8,
+    encoding: Encoding,
+    edits: ArrayList(TextEdit) = .empty,
+
+    fn collect(rename: *AliasRename, node: Node) OOM!void {
+        if (std.mem.eql(u8, node.kind(), "rule_alias")) {
+            if (std.mem.eql(u8, sliceForNode(rename.source, node), rename.old)) {
+                try rename.edits.append(rename.arena, .{
+                    .range = rangeFromNode(rename.source, node, rename.encoding),
+                    .newText = rename.new,
+                });
+            }
+            return;
+        }
+        if (std.mem.eql(u8, node.kind(), "zig_code")) return rename.collectCode(node);
+        const count = node.namedChildCount();
+        var index: u32 = 0;
+        while (index < count) : (index += 1) try rename.collect(node.namedChild(index).?);
     }
 
-    const child_count = node.namedChildCount();
-    var index: u32 = 0;
-    while (index < child_count) : (index += 1) {
-        try collectAliasRenameEdits(
-            node.namedChild(index).?,
-            source,
-            alias_name,
-            new_name,
-            arena,
-            edits,
-            seen_starts,
-            offset_encoding,
-        );
-    }
-}
-
-fn appendRenameEdit(
-    source: []const u8,
-    node: Node,
-    new_name: []const u8,
-    arena: Allocator,
-    edits: *ArrayList(TextEdit),
-    seen_starts: *AutoHashMapUnmanaged(usize, void),
-    offset_encoding: Encoding,
-) OOM!void {
-    const start = node.startByte();
-    const gop = try seen_starts.getOrPut(arena, start);
-    if (gop.found_existing) return;
-
-    try edits.append(arena, .{
-        .range = rangeFromNode(source, node, offset_encoding),
-        .newText = new_name,
-    });
-}
-
-fn collectAliasCodeBlockRanges(
-    source: []const u8,
-    scope: *const AliasRenameScope,
-    arena: Allocator,
-    ranges: *ArrayList(TsRange),
-    seen_starts: *AutoHashMapUnmanaged(usize, void),
-) OOM!void {
-    for (scope.rules.items) |rule| {
-        if (zigCodeRangeInNode(rule)) |range| {
-            try appendCodeRange(arena, ranges, seen_starts, range);
+    fn collectCode(rename: *AliasRename, code: Node) OOM!void {
+        const owner = code.parent().?.parent().?;
+        const pair = if (firstNamedChildOfKind(owner, "named_action")) |action|
+            magicCommentPairFromNamedAction(rename.source, action, rename.old)
+        else
+            magicCommentPairFromGrammarRule(rename.source, owner, rename.old);
+        const body = try rename.arena.dupeSentinel(u8, sliceForNode(rename.source, code), 0);
+        defer rename.arena.free(body);
+        const base = code.startByte();
+        var tokenizer = Tokenizer.init(body);
+        var previous_end: usize = 0;
+        while (true) {
+            const token = tokenizer.next();
+            // Zig skips line comments. Look for overwrite markers only between
+            // tokens, so marker text inside a literal cannot become an edit.
+            if (pair) |p| {
+                const gap = body[previous_end..token.loc.start];
+                if (gap.len >= "// A-overwrites-B\n".len) {
+                    try rename.collectOverwrites(base + previous_end, gap, p);
+                }
+            }
+            if (token.tag == .eof) return;
+            previous_end = token.loc.end;
+            // Zitron's @X token-enum reference is a Zig builtin token.
+            const start = token.loc.start + @intFromBool(token.tag == .builtin);
+            if (!std.mem.eql(u8, body[start..token.loc.end], rename.old)) continue;
+            try rename.edits.append(rename.arena, .{
+                .range = lsp.offsets.locToRange(rename.source, .{
+                    .start = base + start,
+                    .end = base + token.loc.end,
+                }, rename.encoding),
+                .newText = rename.new,
+            });
         }
     }
-    for (scope.impl_directives.items) |directive| {
-        if (implActionNameInDirective(source, directive)) |action| {
-            if (!scope.hasActionName(action)) continue;
-        } else continue;
-        if (zigCodeRangeInNode(directive)) |range| {
-            try appendCodeRange(arena, ranges, seen_starts, range);
+
+    fn collectOverwrites(
+        rename: *AliasRename,
+        base: usize,
+        gap: []const u8,
+        pair: MagicCommentPair,
+    ) OOM!void {
+        var lines = std.mem.splitScalar(u8, gap, '\n');
+        while (lines.next()) |line| {
+            const comment = std.mem.trimStart(u8, line, " \t");
+            const names = std.mem.cutPrefix(u8, comment, "// ") orelse continue;
+            const rest = std.mem.cutPrefix(u8, names, pair.lhs_alias) orelse continue;
+            const rhs = std.mem.cutPrefix(u8, rest, "-overwrites-") orelse continue;
+            if (!std.mem.eql(u8, rhs, pair.rhs_alias)) continue;
+            const end = base + (lines.index orelse break);
+            const lhs_new = std.mem.eql(u8, pair.lhs_alias, rename.old);
+            const rhs_new = std.mem.eql(u8, pair.rhs_alias, rename.old);
+            try rename.edits.append(rename.arena, .{
+                .range = lsp.offsets.locToRange(rename.source, .{
+                    .start = end - comment.len - 1,
+                    .end = end,
+                }, rename.encoding),
+                .newText = try std.fmt.allocPrint(rename.arena, "// {s}-overwrites-{s}\n", .{
+                    if (lhs_new) rename.new else pair.lhs_alias,
+                    if (rhs_new) rename.new else pair.rhs_alias,
+                }),
+            });
         }
     }
-}
-
-fn appendCodeRange(
-    arena: Allocator,
-    ranges: *ArrayList(TsRange),
-    seen_starts: *AutoHashMapUnmanaged(usize, void),
-    range: TsRange,
-) OOM!void {
-    const gop = try seen_starts.getOrPut(arena, range.start_byte);
-    if (gop.found_existing) return;
-    try ranges.append(arena, range);
-}
+};
 
 fn collectRulesForAction(
     source: []const u8,
@@ -2305,42 +2204,13 @@ const MagicCommentPair = struct {
     rhs_alias: []const u8,
 };
 
-fn collectMagicCommentPairs(
-    source: []const u8,
-    scope: *const AliasRenameScope,
-    alias_name: []const u8,
-    allocator: Allocator,
-    pairs: *ArrayList(MagicCommentPair),
-) OOM!void {
-    for (scope.rules.items) |rule| {
-        if (std.mem.eql(u8, rule.kind(), "grammar_rule")) {
-            if (magicCommentPairFromGrammarRule(source, rule, alias_name)) |pair| {
-                try appendMagicCommentPair(allocator, pairs, pair);
-            }
-        }
-        if (firstNamedChildOfKind(rule, "named_action")) |action| {
-            if (magicCommentPairFromNamedAction(source, action, alias_name)) |pair| {
-                try appendMagicCommentPair(allocator, pairs, pair);
-            }
-        }
-    }
-    for (scope.impl_directives.items) |directive| {
-        if (implActionNameInDirective(source, directive)) |action_name| {
-            if (!scope.hasActionName(action_name)) continue;
-        } else continue;
-        const action = firstNamedChildOfKind(directive, "named_action") orelse continue;
-        if (magicCommentPairFromNamedAction(source, action, alias_name)) |pair| {
-            try appendMagicCommentPair(allocator, pairs, pair);
-        }
-    }
-}
-
 fn magicCommentPairFromGrammarRule(
     source: []const u8,
     rule: Node,
     alias_name: []const u8,
 ) ?MagicCommentPair {
-    const lhs_alias = lhsAliasForRule(rule);
+    const master = masterRuleForDittoRun(rule) orelse return null;
+    const lhs_alias = lhsAliasForRule(master);
     const rhs_alias = firstRhsAliasForRule(rule);
 
     if (lhs_alias) |lhs| {
@@ -2376,21 +2246,6 @@ fn magicCommentPairFromNamedAction(
     };
 }
 
-fn appendMagicCommentPair(
-    allocator: Allocator,
-    pairs: *ArrayList(MagicCommentPair),
-    pair: MagicCommentPair,
-) OOM!void {
-    for (pairs.items) |item| {
-        if (std.mem.eql(u8, item.lhs_alias, pair.lhs_alias) and
-            std.mem.eql(u8, item.rhs_alias, pair.rhs_alias))
-        {
-            return;
-        }
-    }
-    try pairs.append(allocator, pair);
-}
-
 fn lhsAliasForRule(rule: Node) ?Node {
     const lhs = firstNamedChildOfKind(rule, "lhs") orelse return null;
     return firstNamedChildOfKind(lhs, "rule_alias");
@@ -2403,10 +2258,12 @@ fn firstRhsAliasForRule(rule: Node) ?Node {
 
 fn actionAliasNodeAt(action: Node, alias_index: usize) ?Node {
     var found: usize = 0;
-    const child_count = action.namedChildCount();
+    const child_count = action.childCount();
     var index: u32 = 0;
     while (index < child_count) : (index += 1) {
-        const child = action.namedChild(index).?;
+        const child = action.child(index).?;
+        // @action(; X) leaves the LHS slot empty.
+        if (found == 0 and std.mem.eql(u8, child.kind(), ";")) found = 1;
         if (!std.mem.eql(u8, child.kind(), "rule_alias")) continue;
         if (found == alias_index) return child;
         found += 1;
@@ -2472,12 +2329,6 @@ fn ancestorOfKind(node: Node, kind: []const u8) ?Node {
 fn isRuleNode(node: Node) bool {
     const kind = node.kind();
     return std.mem.eql(u8, kind, "grammar_rule") or std.mem.eql(u8, kind, "ditto_rule");
-}
-
-fn zigCodeRangeInNode(node: Node) ?TsRange {
-    const code_block = firstNamedChildOfKind(node, "code_block") orelse return null;
-    const zig_code = firstNamedChildOfKind(code_block, "zig_code") orelse return null;
-    return zig_code.range();
 }
 
 fn hasDirectChildOfKind(node: Node, kind: []const u8) bool {
@@ -2611,18 +2462,6 @@ fn normalizeSymbolName(symbol_name: []const u8) []const u8 {
     const open_paren = std.mem.indexOfScalar(u8, symbol_name, '(') orelse
         return symbol_name;
     return std.mem.trimEnd(u8, symbol_name[0..open_paren], " \t");
-}
-
-fn renameRangeFromNode(source: []const u8, node: Node, offset_encoding: Encoding) Range {
-    const slice = sliceForNode(source, node);
-    const open_paren = std.mem.indexOfScalar(u8, slice, '(') orelse {
-        return rangeFromNode(source, node, offset_encoding);
-    };
-    const start = node.startByte();
-    return lsp.offsets.locToRange(source, .{
-        .start = start,
-        .end = start + std.mem.trimEnd(u8, slice[0..open_paren], " \t").len,
-    }, offset_encoding);
 }
 
 fn tsPointFromIndex(source: []const u8, index: usize) Point {
@@ -3226,7 +3065,6 @@ const Range = types.Range;
 const InlayHint = types.InlayHint;
 const TextEdit = types.TextEdit;
 const AutoHashMapUnmanaged = std.AutoHashMapUnmanaged;
-const TsRange = ts.Range;
 const ResultType = lsp.ResultType;
 const Location = types.Location;
 const DocumentHighlight = types.DocumentHighlight;

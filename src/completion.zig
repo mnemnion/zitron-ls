@@ -149,6 +149,67 @@ pub fn signatureHelp(
     };
 }
 
+/// Complete the name and the entire signature in one edit, before the opening '('.
+pub fn completeImplSignatures(
+    allocator: Allocator,
+    source: []const u8,
+    root: Node,
+    position: Position,
+    encoding: Encoding,
+) OOM!?[]const CompletionItem {
+    const index = lsp.offsets.positionToIndex(source, position, encoding);
+    var start = index;
+    while (start > 0 and isIdentifierByte(source[start - 1])) start -= 1;
+    const prefix = source[start..index];
+    const has_at = start > 0 and source[start - 1] == '@';
+    if (has_at) start -= 1;
+    const before = std.mem.trimEnd(u8, source[0..start], " \t");
+    if (before.len == start or !std.mem.endsWith(u8, before, "%impl")) return null;
+    const directive = nodeNearByte(root, before.len);
+    if (!std.mem.eql(u8, directive.kind(), "impl_name")) return null;
+
+    var end = index;
+    if (end == start and end < source.len and source[end] == '@') end += 1;
+    while (end < source.len and isIdentifierByte(source[end])) end += 1;
+    // Replace an existing argument list as well, including auto-paired ().
+    const suffix = std.mem.trimStart(u8, source[end..], " \t");
+    if (std.mem.startsWith(u8, suffix, "(")) {
+        end = source.len - suffix.len + 1;
+        while (end < source.len) : (end += 1) {
+            switch (source[end]) {
+                'a'...'z', 'A'...'Z', '0'...'9', '_', ';', ',', ' ', '\t' => {},
+                ')' => {
+                    end += 1;
+                    break;
+                },
+                else => break,
+            }
+        }
+    }
+    const range = lsp.offsets.locToRange(source, .{ .start = start, .end = end }, encoding);
+
+    var items: ArrayList(CompletionItem) = .empty;
+    var seen: StringHashMapUnmanaged(void) = .empty;
+    defer seen.deinit(allocator);
+    var cursor = root.walk();
+    defer cursor.destroy();
+    var more = cursor.gotoFirstChild();
+    while (more) : (more = cursor.gotoNextSibling()) {
+        const action = actionDefinition(source, cursor.node()) orelse continue;
+        if (!std.mem.startsWith(u8, action.name[1..], prefix)) continue;
+        if ((try seen.getOrPut(allocator, action.name)).found_existing) continue;
+        const signature = try formatter.normalizeAction(allocator, action.text);
+        try items.append(allocator, .{
+            .label = signature,
+            .kind = .Function,
+            .filterText = if (has_at) action.name else action.name[1..],
+            .textEdit = .{ .text_edit = .{ .range = range, .newText = signature } },
+        });
+    }
+    if (items.items.len == 0) return null;
+    return try items.toOwnedSlice(allocator);
+}
+
 /// Returns named-action alias completions for `%impl @action(` contexts.
 pub fn completeImplAliases(
     allocator: Allocator,
@@ -523,26 +584,36 @@ fn isActionArgumentByte(byte: u8, kind: ActionArgumentKind) bool {
     };
 }
 
+const ActionDefinition = struct {
+    name: []const u8,
+    text: []const u8,
+};
+
+fn actionDefinition(source: []const u8, rule: Node) ?ActionDefinition {
+    if (!isRuleNode(rule)) return null;
+    const action = firstNamedChildOfKind(rule, "named_action") orelse return null;
+    if (action.hasError()) return null;
+    const name = firstNamedChildOfKind(action, "action_name") orelse return null;
+    return .{ .name = sliceForNode(source, name), .text = sliceForNode(source, action) };
+}
+
 fn actionAliasesForName(
     allocator: Allocator,
     source: []const u8,
     root: Node,
     action_name: []const u8,
 ) OOM!?[]const u8 {
-    var aliases: ArrayList([]const u8) = .empty;
-    try collectActionAliases(source, root, action_name, &aliases, allocator);
-    if (aliases.items.len == 0) return null;
-
-    var formatted: ArrayList(u8) = .empty;
-    for (aliases.items, 0..) |alias, index| {
-        if (index == 1) {
-            try formatted.appendSlice(allocator, "; ");
-        } else if (index > 1) {
-            try formatted.appendSlice(allocator, ", ");
-        }
-        try formatted.appendSlice(allocator, alias);
+    var cursor = root.walk();
+    defer cursor.destroy();
+    var more = cursor.gotoFirstChild();
+    while (more) : (more = cursor.gotoNextSibling()) {
+        const action = actionDefinition(source, cursor.node()) orelse continue;
+        if (!std.mem.eql(u8, action.name, action_name)) continue;
+        const signature = try formatter.normalizeAction(allocator, action.text);
+        const aliases = signature[action.name.len + 1 .. signature.len - 1];
+        return if (aliases.len == 0) null else aliases;
     }
-    return try formatted.toOwnedSlice(allocator);
+    return null;
 }
 
 fn signatureParameters(
@@ -591,43 +662,6 @@ fn activeActionParameter(argument_text: []const u8, parameter_count: usize) ?u32
         if (byte == ';' or byte == ',') index += 1;
     }
     return @intCast(@min(index, parameter_count - 1));
-}
-
-fn collectActionAliases(
-    source: []const u8,
-    node: Node,
-    action_name: []const u8,
-    aliases: *ArrayList([]const u8),
-    allocator: Allocator,
-) OOM!void {
-    if (std.mem.eql(u8, node.kind(), "named_action") and isActionDefinition(node)) {
-        const maybe_name = firstNamedChildOfKind(node, "action_name");
-        if (maybe_name) |name_node| {
-            if (std.mem.eql(u8, sliceForNode(source, name_node), action_name)) {
-                try collectRuleAliases(source, node, aliases, allocator);
-                return;
-            }
-        }
-    }
-
-    const child_count = node.namedChildCount();
-    var index: u32 = 0;
-    while (index < child_count) : (index += 1) {
-        try collectActionAliases(
-            source,
-            node.namedChild(index).?,
-            action_name,
-            aliases,
-            allocator,
-        );
-        if (aliases.items.len != 0) return;
-    }
-}
-
-fn isActionDefinition(node: Node) bool {
-    const parent = node.parent() orelse return false;
-    const kind = parent.kind();
-    return std.mem.eql(u8, kind, "grammar_rule") or std.mem.eql(u8, kind, "ditto_rule");
 }
 
 fn collectRuleAliases(
@@ -1164,6 +1198,7 @@ test "directive completions ignore directive text inside %code blocks" {
 }
 
 const std = @import("std");
+const formatter = @import("zitron-format");
 const Allocator = std.mem.Allocator;
 const OOM = Allocator.Error;
 const lsp = @import("lsp");

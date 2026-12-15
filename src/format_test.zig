@@ -99,6 +99,18 @@ test "format inline impl runs span comments and single blanks" {
     );
 }
 
+test "format inline impl runs align through invalid Zig" {
+    try golden(
+        "%impl @a() {x();}\n%impl @long() {x =  ;}\n%impl @bb() {y();}\n",
+        "%impl @a()    { x(); }\n%impl @long() {x =  ;}\n%impl @bb()   { y(); }\n",
+    );
+    const invalid = "{x = " ++ @as([260]u8, @splat('y')) ++ " + ;}";
+    try golden(
+        "%impl @a() {x();}\n%impl @b() " ++ invalid ++ "\n%impl @ccc() {y();}\n",
+        "%impl @a()   { x(); }\n%impl @b() " ++ invalid ++ "\n%impl @ccc() { y(); }\n",
+    );
+}
+
 test "format inline impl runs stop at blocks, other directives and double blanks" {
     try golden(
         "%impl @a() {x();}\n%impl @bb() {y();}\n" ++

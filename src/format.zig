@@ -504,26 +504,29 @@ const Document = struct {
                     particle.end_width = end_width;
                 }
             } else if (item.job) |work| {
+                const prefix_width = if (item.block) 0 else width(item.text);
+                var code_width: usize = 0;
                 if (work.result) |text| {
-                    const body = std.mem.trim(u8, text, " \t\r\n");
                     const line = if (item.block) null else try compactCode(
                         document.allocator,
-                        body,
+                        std.mem.trim(u8, text, " \t\r\n"),
                     );
                     if (line) |code| {
-                        const prefix_width = width(item.text);
-                        const code_width = width(code) + 4;
+                        code_width = width(code) + 4;
                         item.block = prefix_width + 1 + code_width > 100;
-                        if (item.is_impl and !item.block) {
-                            item.impl_width = @intCast(prefix_width);
-                            item.code_width = @intCast(code_width);
-                        }
                     } else item.block = true;
                     item.raw_code = if (item.block) text else try std.fmt.allocPrint(
                         document.allocator,
                         "{{ {s} }}",
                         .{line.?},
                     );
+                } else if (!item.block) {
+                    // Preserve rejected Zig verbatim, but keep its brace in the run.
+                    code_width = width(item.raw_code);
+                }
+                if (item.is_impl and !item.block and prefix_width < 100) {
+                    item.impl_width = @intCast(prefix_width);
+                    item.code_width = @intCast(@min(code_width, 100));
                 }
             }
             item.comment_width = width(item.comment);
@@ -1943,7 +1946,8 @@ fn normalize(allocator: Allocator, text: []const u8, pipe_spaces: bool) OOM![]co
     return output.text();
 }
 
-fn normalizeAction(allocator: Allocator, text: []const u8) OOM![]const u8 {
+/// Format a named action signature, borrowing the input when already canonical.
+pub fn normalizeAction(allocator: Allocator, text: []const u8) OOM![]const u8 {
     const open = std.mem.indexOfScalar(u8, text, '(') orelse return text;
     const close = std.mem.lastIndexOfScalar(u8, text, ')') orelse return text;
     const arguments = text[open + 1 .. close];

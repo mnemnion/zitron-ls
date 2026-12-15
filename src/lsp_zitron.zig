@@ -7,7 +7,7 @@
 pub const server_name = "zitron-ls";
 
 const server_version = "0.0.1";
-const zitron_completion_triggers = [_][]const u8{ "%", "(" };
+const zitron_completion_triggers = [_][]const u8{ "%", "(", "@" };
 const zitron_signature_help_triggers = [_][]const u8{ "(", ";", "," };
 const zitron_signature_help_retriggers = [_][]const u8{ ";", "," };
 const first_server_request_id = 1_000_000;
@@ -628,7 +628,13 @@ pub const Server = struct {
         }
 
         const root = doc.tree.rootNode();
-        const items = try completion.completeImplAliases(
+        const items = try completion.completeImplSignatures(
+            arena,
+            doc.source,
+            root,
+            params.position,
+            server.offset_encoding,
+        ) orelse try completion.completeImplAliases(
             arena,
             doc.source,
             root,
@@ -1337,28 +1343,27 @@ pub const Server = struct {
             });
             return null;
         };
-        if (doc.containsZigCodeAtPosition(server.offset_encoding, params.position)) {
-            const result = try server.zig_middleware.forwardRename(
-                arena,
-                params.textDocument.uri,
-                params,
-            );
-            log.debug("LSP -> textDocument/rename uri={s} " ++
-                "route=zig edit_count={} null={} elapsed_ns={}", .{
-                params.textDocument.uri,
-                workspaceEditResultCount(result),
-                result == null,
-                server.logElapsedNs(start),
-            });
-            return result;
-        }
-
-        const symbol = doc.renameSymbolAtPosition(
-            server.rename_query,
+        const symbol = (try doc.renameSymbolAtPosition(
+            arena,
             server.tags_query,
             server.offset_encoding,
             params.position,
-        ) orelse {
+        )) orelse {
+            if (doc.containsZigCodeAtPosition(server.offset_encoding, params.position)) {
+                const result = try server.zig_middleware.forwardRename(
+                    arena,
+                    params.textDocument.uri,
+                    params,
+                );
+                log.debug("LSP -> textDocument/rename uri={s} " ++
+                    "route=zig edit_count={} null={} elapsed_ns={}", .{
+                    params.textDocument.uri,
+                    workspaceEditResultCount(result),
+                    result == null,
+                    server.logElapsedNs(start),
+                });
+                return result;
+            }
             log.debug("LSP -> textDocument/rename uri={s} " ++
                 "route=zitron result=null reason=no_symbol elapsed_ns={}", .{
                 params.textDocument.uri,
@@ -1373,28 +1378,7 @@ pub const Server = struct {
             params.newName,
             server.offset_encoding,
         );
-        var all_edits: ArrayList(TextEdit) = .empty;
-        try all_edits.appendSlice(arena, edits);
-        if (symbol.kind == .alias) {
-            const code_ranges = try doc.aliasCodeBlockRangesForRename(arena, symbol);
-            const code_edits = (try server.zig_middleware.aliasCodeBlockRenameEdits(
-                arena,
-                params.textDocument.uri,
-                symbol.symbol_name,
-                params.newName,
-                code_ranges,
-                server.offset_encoding,
-            )) orelse return null;
-            const magic_comment_edits = try doc.aliasMagicCommentEditsForRename(
-                arena,
-                symbol,
-                params.newName,
-                server.offset_encoding,
-            );
-            try all_edits.appendSlice(arena, magic_comment_edits);
-            try all_edits.appendSlice(arena, code_edits);
-        }
-        if (all_edits.items.len == 0) {
+        if (edits.len == 0) {
             log.debug("LSP -> textDocument/rename uri={s} " ++
                 "route=zitron result=null reason=no_edits elapsed_ns={}", .{
                 params.textDocument.uri,
@@ -1404,13 +1388,12 @@ pub const Server = struct {
         }
 
         var changes = ArrayHashMap([]const TextEdit){};
-        const owned_edits = try all_edits.toOwnedSlice(arena);
-        try changes.map.put(arena, params.textDocument.uri, owned_edits);
+        try changes.map.put(arena, params.textDocument.uri, edits);
         const result: ResultType("textDocument/rename") = .{ .changes = changes };
         log.debug("LSP -> textDocument/rename uri={s} " ++
             "route=zitron edit_count={} elapsed_ns={}", .{
             params.textDocument.uri,
-            owned_edits.len,
+            edits.len,
             server.logElapsedNs(start),
         });
         return result;
@@ -2002,15 +1985,16 @@ test "server capabilities merge zls completion triggers" {
     const capabilities = serverCapabilities(
         arena_state.allocator(),
         .@"utf-8",
-        &.{ ".", ":", "(" },
+        &.{ ".", ":", "(", "@" },
     );
     const triggers = capabilities.completionProvider.?.triggerCharacters.?;
 
-    try expectEqual(@as(usize, 4), triggers.len);
+    try expectEqual(@as(usize, 5), triggers.len);
     try expectEqualStrings("%", triggers[0]);
     try expectEqualStrings("(", triggers[1]);
-    try expectEqualStrings(".", triggers[2]);
-    try expectEqualStrings(":", triggers[3]);
+    try expectEqualStrings("@", triggers[2]);
+    try expectEqualStrings(".", triggers[3]);
+    try expectEqualStrings(":", triggers[4]);
 }
 
 test "server supports declaration as definition for grammar symbols" {
@@ -2155,6 +2139,58 @@ test "server returns directive completions from stored live document state" {
         },
         else => return error.UnexpectedCompletionResult,
     }
+}
+
+test "impl name completion inserts one full signature per rule action" {
+    var server = try Server.init(testing_allocator);
+    defer server.deinit();
+    var arena = ArenaAllocator.init(testing_allocator);
+    defer arena.deinit();
+
+    const uri = "file:///samples/impl_names.zy";
+    const sample =
+        \\pair(P) ::= KEY(K) VALUE(V). @on_pair(P;K,V)
+        \\  ``       VALUE(V). @on_one(P; V)
+        \\more(P) ::= KEY(K) VALUE(V). @on_pair(P; K, V)
+        \\start ::= ID(A). @read(; A)
+        \\empty ::= . @empty()
+        \\%impl @unused(A) {}
+        \\%impl @on_pold () { keep(); }
+        \\%impl @
+    ;
+    try server.putDocument(uri, 1, sample);
+    const all = (try server.@"textDocument/completion"(arena.allocator(), .{
+        .textDocument = .{ .uri = uri },
+        .position = lsp.offsets.indexToPosition(sample, sample.len, test_offset_encoding),
+        .context = .{ .triggerKind = .TriggerCharacter, .triggerCharacter = "@" },
+    })) orelse return error.UnexpectedCompletionResult;
+    const items = all.completion_items;
+    try expectEqual(4, items.len);
+    const expected = [_][]const u8{
+        "@on_pair(P; K, V)", "@on_one(P;V)", "@read(;A)", "@empty()",
+    };
+    for (expected) |signature| {
+        const item = completionItemWithLabel(items, signature) orelse
+            return error.UnexpectedCompletionResult;
+        const edit = item.textEdit.?.text_edit;
+        try expectEqualStrings(signature, edit.newText);
+        try expectEqualStrings(
+            "@",
+            lsp.offsets.rangeToSlice(sample, edit.range, test_offset_encoding),
+        );
+    }
+
+    const filtered = (try server.@"textDocument/completion"(arena.allocator(), .{
+        .textDocument = .{ .uri = uri },
+        .position = try positionOfText(sample, "old ()"),
+    })) orelse return error.UnexpectedCompletionResult;
+    try expectEqual(1, filtered.completion_items.len);
+    const edit = filtered.completion_items[0].textEdit.?.text_edit;
+    try expectEqualStrings("@on_pair(P; K, V)", edit.newText);
+    try expectEqualStrings(
+        "@on_pold ()",
+        lsp.offsets.rangeToSlice(sample, edit.range, test_offset_encoding),
+    );
 }
 
 test "server returns impl alias list completion from action definition" {
@@ -3784,16 +3820,24 @@ test "rename returns grammar-side edits without including aliases" {
     try expectRenameEdits(sample, terminal_edit, uri, "PLUS", "ADD", 1);
     try expectRenamePreservesAliasText(sample, terminal_edit, "|MINUS");
 
+    const impl_edit = (try server.@"textDocument/rename"(arena_state.allocator(), .{
+        .textDocument = .{ .uri = uri },
+        .position = try positionOfTextAfter(sample, try byteIndexOf(sample, "%impl"), "on_expr"),
+        .newName = "on_expression",
+    })) orelse return error.UnexpectedRenameResult;
+    try expectRenameEdits(sample, impl_edit, uri, "on_expr", "on_expression", 2);
+    try expectRenamePreservesAliasText(sample, impl_edit, "(A; N)");
+
     const action_edit = (try server.@"textDocument/rename"(arena_state.allocator(), .{
         .textDocument = .{ .uri = uri },
         .position = try positionOfText(sample, "on_expr(A; N)"),
         .newName = "@on_expression",
     })) orelse return error.UnexpectedRenameResult;
-    try expectRenameEdits(sample, action_edit, uri, "@on_expr", "@on_expression", 2);
+    try expectRenameEdits(sample, action_edit, uri, "on_expr", "on_expression", 2);
     try expectRenamePreservesAliasText(sample, action_edit, "(A; N)");
 }
 
-test "rename returns scoped alias grammar edits" {
+test "rename returns scoped alias grammar and code edits" {
     var server = try Server.init(testing_allocator);
     defer server.deinit();
     var arena_state = ArenaAllocator.init(testing_allocator);
@@ -3815,7 +3859,7 @@ test "rename returns scoped alias grammar edits" {
         .position = try positionOfTextAfter(sample, first_alias + "expr(".len, "A"),
         .newName = "Value",
     })) orelse return error.UnexpectedRenameResult;
-    try expectRenameEdits(sample, rule_alias_edit, uri, "A", "Value", 8);
+    try expectRenameEdits(sample, rule_alias_edit, uri, "A", "Value", 10);
     try expectRenameDoesNotTouchText(sample, rule_alias_edit, "term(A) ::= NUMBER(A)");
 
     _ = arena_state.reset(.retain_capacity);
@@ -3830,8 +3874,88 @@ test "rename returns scoped alias grammar edits" {
         ),
         .newName = "Value",
     })) orelse return error.UnexpectedRenameResult;
-    try expectRenameEdits(sample, impl_alias_edit, uri, "A", "Value", 8);
+    try expectRenameEdits(sample, impl_alias_edit, uri, "A", "Value", 10);
     try expectRenameDoesNotTouchText(sample, impl_alias_edit, "term(A) ::= NUMBER(A)");
+}
+
+test "rename aliases in both conditional implementations from a signature or code" {
+    var server = try Server.init(testing_allocator);
+    defer server.deinit();
+    var arena = ArenaAllocator.init(testing_allocator);
+    defer arena.deinit();
+
+    const uri = "file:///samples/conditional.zy";
+    const sample =
+        \\expr(A) ::= NUMBER(X). @number(A; X)
+        \\%ifdef PRINT
+        \\%impl @number(A; X) { A = f(@X, X, local_X, "X", 'X'); }
+        \\%else
+        \\%impl @number(A; X) {
+        \\    A = X; // X
+        \\    _ = @"X";
+        \\    _ =
+        \\        \\X
+        \\    ;
+        \\}
+        \\%endif
+        \\other(A) ::= NUMBER(X). { A = X; }
+    ;
+    try server.putDocument(uri, 1, sample);
+    for ([_][]const u8{ "X) { A", "X, X", "X; // X" }) |needle| {
+        const result = (try server.@"textDocument/rename"(arena.allocator(), .{
+            .textDocument = .{ .uri = uri },
+            .position = try positionOfText(sample, needle),
+            .newName = "Value",
+        })) orelse return error.UnexpectedRenameResult;
+        try expectRenameEdits(sample, result, uri, "X", "Value", 7);
+        try expectRenameDoesNotTouchText(sample, result, "local_X, \"X\", 'X'");
+        try expectRenameDoesNotTouchText(sample, result, "// X");
+        try expectRenameDoesNotTouchText(sample, result, "@\"X\"");
+        try expectRenameDoesNotTouchText(sample, result, "\\\\X");
+        try expectRenameDoesNotTouchText(sample, result, "other(A) ::= NUMBER(X). { A = X; }");
+    }
+}
+
+test "rename keeps the first RHS of a void action local to its ditto alternative" {
+    var server = try Server.init(testing_allocator);
+    defer server.deinit();
+    var arena = ArenaAllocator.init(testing_allocator);
+    defer arena.deinit();
+    const uri = "file:///samples/void.zy";
+    const sample =
+        \\expr ::= NUMBER(X). @number(; X)
+        \\  ``     STRING(X). @string(; X)
+        \\%impl @number(; X) { use(X); }
+        \\%impl @string(; X) { use(X); }
+    ;
+    try server.putDocument(uri, 1, sample);
+    const result = (try server.@"textDocument/rename"(arena.allocator(), .{
+        .textDocument = .{ .uri = uri },
+        .position = try positionOfText(sample, "X) { use"),
+        .newName = "Num",
+    })) orelse return error.UnexpectedRenameResult;
+    try expectRenameEdits(sample, result, uri, "X", "Num", 4);
+    try expectRenameDoesNotTouchText(sample, result, "STRING(X). @string(; X)");
+    try expectRenameDoesNotTouchText(sample, result, "%impl @string(; X) { use(X); }");
+}
+
+test "rename inline aliases from inherited ditto code" {
+    var server = try Server.init(testing_allocator);
+    defer server.deinit();
+    var arena = ArenaAllocator.init(testing_allocator);
+    defer arena.deinit();
+    const uri = "file:///samples/inline.zy";
+    const sample =
+        \\expr(A) ::= NUMBER(N). { A = N; }
+        \\  ``        ZERO. { A = 0; }
+    ;
+    try server.putDocument(uri, 1, sample);
+    const result = (try server.@"textDocument/rename"(arena.allocator(), .{
+        .textDocument = .{ .uri = uri },
+        .position = try positionOfText(sample, "A = 0"),
+        .newName = "Out",
+    })) orelse return error.UnexpectedRenameResult;
+    try expectRenameEdits(sample, result, uri, "A", "Out", 3);
 }
 
 test "rename rewrites magic overwrite comments for special aliases" {
@@ -3859,7 +3983,7 @@ test "rename rewrites magic overwrite comments for special aliases" {
         .position = try positionOfTextAfter(sample, lhs_alias + "form(".len, "F"),
         .newName = "Value",
     })) orelse return error.UnexpectedRenameResult;
-    try expectRenameEditCount(lhs_edit, uri, 4);
+    try expectRenameEditCount(lhs_edit, uri, 5);
     try expectRenameHasEdit(
         sample,
         lhs_edit,
@@ -3879,7 +4003,7 @@ test "rename rewrites magic overwrite comments for special aliases" {
         ),
         .newName = "List",
     })) orelse return error.UnexpectedRenameResult;
-    try expectRenameEditCount(rhs_edit, uri, 4);
+    try expectRenameEditCount(rhs_edit, uri, 5);
     try expectRenameHasEdit(
         sample,
         rhs_edit,
@@ -3930,7 +4054,7 @@ test "rename follows ditto aliases from master and named actions" {
         .position = try positionOfTextAfter(sample, lhs_alias + "form(".len, "F"),
         .newName = "Value",
     })) orelse return error.UnexpectedRenameResult;
-    try expectRenameEditCount(lhs_edit, uri, 7);
+    try expectRenameEditCount(lhs_edit, uri, 9);
     try expectRenameHasEdit(
         sample,
         lhs_edit,
@@ -3957,7 +4081,7 @@ test "rename follows ditto aliases from master and named actions" {
         ),
         .newName = "Value",
     })) orelse return error.UnexpectedRenameResult;
-    try expectRenameEditCount(impl_lhs_edit, uri, 7);
+    try expectRenameEditCount(impl_lhs_edit, uri, 9);
     try expectRenameHasEdit(
         sample,
         impl_lhs_edit,
@@ -3980,7 +4104,7 @@ test "rename follows ditto aliases from master and named actions" {
         .position = try positionOfTextAfter(sample, ditto_rhs + "map(".len, "M"),
         .newName = "MapValue",
     })) orelse return error.UnexpectedRenameResult;
-    try expectRenameEditCount(rhs_edit, uri, 4);
+    try expectRenameEditCount(rhs_edit, uri, 5);
     try expectRenameHasEdit(
         sample,
         rhs_edit,
