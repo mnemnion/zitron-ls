@@ -753,7 +753,7 @@ pub fn renameEdits(
         return try aliasRenameEdits(document, arena, symbol, new_name, offset_encoding);
     }
 
-    // The leading @ is action syntax. Leave it in the document even if the client supplies it.
+    // Preserve the action's leading @ even if the client supplies one.
     const is_action = symbol.kind == .action;
     const replacement = if (is_action) std.mem.trimStart(u8, new_name, "@") else new_name;
 
@@ -1179,7 +1179,8 @@ fn codeIdentifierAt(
         if (token.loc.start <= offset and offset < token.loc.end) {
             if (token.tag != .identifier and token.tag != .builtin) return null;
             return .{
-                .start = code.startByte() + token.loc.start + @intFromBool(token.tag == .builtin),
+                .start = code.startByte() + token.loc.start +
+                    @intFromBool(token.tag == .builtin),
                 .end = code.startByte() + token.loc.end,
             };
         }
@@ -1989,6 +1990,7 @@ fn aliasRenameEdits(
     return try rename.edits.toOwnedSlice(arena);
 }
 
+/// Collects edits for an alias in grammar rules and embedded Zig.
 const AliasRename = struct {
     arena: Allocator,
     source: []const u8,
@@ -2019,7 +2021,11 @@ const AliasRename = struct {
             magicCommentPairFromNamedAction(rename.source, action, rename.old)
         else
             magicCommentPairFromGrammarRule(rename.source, owner, rename.old);
-        const body = try rename.arena.dupeSentinel(u8, sliceForNode(rename.source, code), 0);
+        const body = try rename.arena.dupeSentinel(
+            u8,
+            sliceForNode(rename.source, code),
+            0,
+        );
         defer rename.arena.free(body);
         const base = code.startByte();
         var tokenizer = Tokenizer.init(body);
@@ -2070,10 +2076,14 @@ const AliasRename = struct {
                     .start = end - comment.len - 1,
                     .end = end,
                 }, rename.encoding),
-                .newText = try std.fmt.allocPrint(rename.arena, "// {s}-overwrites-{s}\n", .{
-                    if (lhs_new) rename.new else pair.lhs_alias,
-                    if (rhs_new) rename.new else pair.rhs_alias,
-                }),
+                .newText = try std.fmt.allocPrint(
+                    rename.arena,
+                    "// {s}-overwrites-{s}\n",
+                    .{
+                        if (lhs_new) rename.new else pair.lhs_alias,
+                        if (rhs_new) rename.new else pair.rhs_alias,
+                    },
+                ),
             });
         }
     }

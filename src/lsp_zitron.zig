@@ -3822,7 +3822,11 @@ test "rename returns grammar-side edits without including aliases" {
 
     const impl_edit = (try server.@"textDocument/rename"(arena_state.allocator(), .{
         .textDocument = .{ .uri = uri },
-        .position = try positionOfTextAfter(sample, try byteIndexOf(sample, "%impl"), "on_expr"),
+        .position = try positionOfTextAfter(
+            sample,
+            try byteIndexOf(sample, "%impl"),
+            "on_expr",
+        ),
         .newName = "on_expression",
     })) orelse return error.UnexpectedRenameResult;
     try expectRenameEdits(sample, impl_edit, uri, "on_expr", "on_expression", 2);
@@ -3912,7 +3916,11 @@ test "rename aliases in both conditional implementations from a signature or cod
         try expectRenameDoesNotTouchText(sample, result, "// X");
         try expectRenameDoesNotTouchText(sample, result, "@\"X\"");
         try expectRenameDoesNotTouchText(sample, result, "\\\\X");
-        try expectRenameDoesNotTouchText(sample, result, "other(A) ::= NUMBER(X). { A = X; }");
+        try expectRenameDoesNotTouchText(
+            sample,
+            result,
+            "other(A) ::= NUMBER(X). { A = X; }",
+        );
     }
 }
 

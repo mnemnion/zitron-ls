@@ -186,7 +186,10 @@ pub fn completeImplSignatures(
             }
         }
     }
-    const range = lsp.offsets.locToRange(source, .{ .start = start, .end = end }, encoding);
+    const range = lsp.offsets.locToRange(source, .{
+        .start = start,
+        .end = end,
+    }, encoding);
 
     var items: ArrayList(CompletionItem) = .empty;
     var seen: StringHashMapUnmanaged(void) = .empty;
@@ -584,6 +587,7 @@ fn isActionArgumentByte(byte: u8, kind: ActionArgumentKind) bool {
     };
 }
 
+/// The action name and full signature as written in a grammar rule.
 const ActionDefinition = struct {
     name: []const u8,
     text: []const u8,

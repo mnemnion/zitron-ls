@@ -2019,7 +2019,7 @@ const Middleware = struct {
             return error.MissingZigDocument;
         if (state.semantic_tokens_current) |*current| {
             if (current.version == doc.version) return current;
-            try middleware.updateSemanticTokensCurrent(arena, zy_uri, doc, current, null);
+            try middleware.updateSemanticTokensCurrent(arena, zy_uri, doc, current);
             return &(middleware.documents.getPtr(zy_uri).?.semantic_tokens_current.?);
         }
         return try middleware.initSemanticTokensCurrent(arena, zy_uri, doc, params);
@@ -2076,22 +2076,22 @@ const Middleware = struct {
         zy_uri: []const u8,
         doc: *ZigDocument,
         current: *const SemanticTokenCollection,
-        maybe_dirty: ?SemanticDirtyRange,
     ) Error!void {
         if (std.mem.eql(u8, doc.zig_text, current.zig_text)) {
             try middleware.updateSemanticTokensCurrentWithoutZigChange(
                 zy_uri,
                 doc,
                 current,
-                maybe_dirty,
             );
             return;
         }
 
         const start = logStart(middleware.io);
-        const dirty = maybe_dirty orelse
-            (try semanticDirtyRangeFromDiff(arena, current.zy_text, doc.zy_text)) orelse
-            fullSemanticDirtyRange(current.zy_text, doc.zy_text);
+        const dirty = (try semanticDirtyRangeFromDiff(
+            arena,
+            current.zy_text,
+            doc.zy_text,
+        )) orelse fullSemanticDirtyRange(current.zy_text, doc.zy_text);
         const current_zy_range = expandSemanticDirtyRange(dirty.current);
         var route: enum { update_range, update_whole_range } = .update_range;
         const map_start = logStart(middleware.io);
@@ -2212,34 +2212,25 @@ const Middleware = struct {
         zy_uri: []const u8,
         doc: *ZigDocument,
         current: *const SemanticTokenCollection,
-        maybe_dirty: ?SemanticDirtyRange,
     ) Error!void {
         const start = logStart(middleware.io);
-        const dirty = maybe_dirty orelse
-            (try semanticDirtyRangeFromDiff(
-                middleware.allocator,
-                current.zy_text,
-                doc.zy_text,
-            ));
-        const current_zy_data = if (dirty) |range|
-            try rebuildSemanticTokenDataWithoutZigChange(
-                middleware.allocator,
-                current.zy_index,
-                range,
-            )
-        else
-            try middleware.allocator.dupe(u32, current.zy_data);
-        errdefer middleware.allocator.free(current_zy_data);
+        var rebuilt = try rebuildSemanticTokensWithoutZigChange(
+            middleware.allocator,
+            current.zy_index,
+            current.zy_text,
+            doc.zy_text,
+        );
+        errdefer rebuilt.deinit(middleware.allocator);
         _ = try middleware.replaceSemanticTokensCurrentOwned(
             zy_uri,
             doc,
-            current_zy_data,
-            null,
+            rebuilt.data,
+            rebuilt.index,
         );
         log.debug("Zig semantic current update_no_zig_change uri={s} " ++
             "token_count={} elapsed_ns={}", .{
             zy_uri,
-            current_zy_data.len / 5,
+            rebuilt.index.len,
             elapsedNs(middleware.io, start),
         });
     }
@@ -5125,6 +5116,41 @@ fn rangeLessThan(_: void, lhs: Range, rhs: Range) bool {
     return positionLessThan(lhs.end, rhs.end);
 }
 
+/// Each change has absolute coordinates in both documents. Keep disjoint
+/// changes separate so tokens between them can follow the preceding edit.
+const SemanticChanges = struct {
+    edits: []const Edit,
+    previous: Position = .{ .line = 0, .character = 0 },
+    current: Position = .{ .line = 0, .character = 0 },
+
+    fn advance(changes: *SemanticChanges) void {
+        const edit = changes.edits[0];
+        changes.edits = changes.edits[1..];
+        const extent = lsp.offsets.indexToPosition(edit.text, edit.text.len, .@"utf-8");
+        if (edit.operation != .insert)
+            changes.previous = advancePosition(changes.previous, extent);
+        if (edit.operation != .delete)
+            changes.current = advancePosition(changes.current, extent);
+    }
+
+    fn next(changes: *SemanticChanges) ?SemanticDirtyRange {
+        while (changes.edits.len != 0 and changes.edits[0].operation == .equal) {
+            if (changes.edits.len == 1) return null;
+            changes.advance();
+        }
+        if (changes.edits.len == 0) return null;
+
+        const previous_start = changes.previous;
+        const current_start = changes.current;
+        while (changes.edits.len != 0 and changes.edits[0].operation != .equal)
+            changes.advance();
+        return .{
+            .previous = .{ .start = previous_start, .end = changes.previous },
+            .current = .{ .start = current_start, .end = changes.current },
+        };
+    }
+};
+
 fn semanticDirtyRangeFromDiff(
     allocator: Allocator,
     previous_zy_text: []const u8,
@@ -5134,54 +5160,13 @@ fn semanticDirtyRangeFromDiff(
     var difference = try differ.diff(allocator, previous_zy_text, current_zy_text);
     defer difference.deinit(allocator);
 
-    var previous_cursor: Position = .{ .line = 0, .character = 0 };
-    var current_cursor: Position = .{ .line = 0, .character = 0 };
-    var previous_dirty: ?Range = null;
-    var current_dirty: ?Range = null;
-
-    var index: usize = 0;
-    while (index < difference.edits.items.len) {
-        const item = difference.edits.items[index];
-        switch (item.operation) {
-            .equal => {
-                previous_cursor = advanceUtf8Position(previous_cursor, item.text);
-                current_cursor = advanceUtf8Position(current_cursor, item.text);
-                index += 1;
-            },
-            .insert, .delete => {
-                const previous_start = previous_cursor;
-                const current_start = current_cursor;
-                while (index < difference.edits.items.len) : (index += 1) {
-                    const edit = difference.edits.items[index];
-                    switch (edit.operation) {
-                        .equal => break,
-                        .insert => current_cursor = advanceUtf8Position(
-                            current_cursor,
-                            edit.text,
-                        ),
-                        .delete => previous_cursor = advanceUtf8Position(
-                            previous_cursor,
-                            edit.text,
-                        ),
-                    }
-                }
-
-                previous_dirty = rangeUnion(previous_dirty, .{
-                    .start = previous_start,
-                    .end = previous_cursor,
-                });
-                current_dirty = rangeUnion(current_dirty, .{
-                    .start = current_start,
-                    .end = current_cursor,
-                });
-            },
-        }
+    var changes = SemanticChanges{ .edits = difference.edits.items };
+    var dirty = changes.next() orelse return null;
+    while (changes.next()) |change| {
+        dirty.previous.end = change.previous.end;
+        dirty.current.end = change.current.end;
     }
-
-    return if (previous_dirty) |previous| .{
-        .previous = previous,
-        .current = current_dirty.?,
-    } else null;
+    return dirty;
 }
 
 fn fullSemanticDirtyRange(
@@ -5201,8 +5186,7 @@ fn fullDocumentRange(text: []const u8) Range {
     };
 }
 
-fn advanceUtf8Position(start_position: Position, text: []const u8) Position {
-    const relative = lsp.offsets.indexToPosition(text, text.len, .@"utf-8");
+fn advancePosition(start_position: Position, relative: Position) Position {
     return if (relative.line == 0) .{
         .line = start_position.line,
         .character = start_position.character + relative.character,
@@ -6291,30 +6275,48 @@ fn rebuildSemanticTokenDataFromRange(
     return rebuilt.data;
 }
 
-fn rebuildSemanticTokenDataWithoutZigChange(
+fn rebuildSemanticTokensWithoutZigChange(
     allocator: Allocator,
     previous_index: []const AbsoluteSemanticToken,
-    dirty: SemanticDirtyRange,
-) Error![]u32 {
-    var rebuilt: ArrayList(AbsoluteSemanticToken) = .empty;
+    previous_zy: []const u8,
+    current_zy: []const u8,
+) Error!SemanticTokenRebuild {
+    var differ: Differ = .default;
+    var difference = try differ.diff(allocator, previous_zy, current_zy);
+    defer difference.deinit(allocator);
+
+    // Both streams are ordered. The last completed change gives the offset
+    // for this token, and only the next change can intersect it.
+    var changes = SemanticChanges{ .edits = difference.edits.items };
+    var preceding: ?SemanticDirtyRange = null;
+    var upcoming = changes.next();
+    var rebuilt = try ArrayList(AbsoluteSemanticToken).initCapacity(
+        allocator,
+        previous_index.len,
+    );
     defer rebuilt.deinit(allocator);
-
-    for (previous_index) |previous_token| {
-        const previous_range = semanticTokenRange(previous_token);
-        if (semanticTokenAffectedByDirty(previous_range, dirty.previous)) continue;
-
-        const current_token = if (!positionLessThan(
-            previous_token.startPosition(),
-            dirty.previous.end,
-        ))
-            try transformSemanticTokenAfterDirty(previous_token, dirty)
+    for (previous_index) |token| {
+        while (upcoming) |change| {
+            if (positionLessThan(token.startPosition(), change.previous.end)) break;
+            preceding = change;
+            upcoming = changes.next();
+        }
+        if (upcoming) |change| {
+            if (semanticTokenAffectedByDirty(semanticTokenRange(token), change.previous))
+                continue;
+        }
+        rebuilt.appendAssumeCapacity(if (preceding) |change|
+            try transformSemanticTokenAfterDirty(token, change)
         else
-            previous_token;
-        try rebuilt.append(allocator, current_token);
+            token);
     }
 
-    std.mem.sort(AbsoluteSemanticToken, rebuilt.items, {}, absoluteSemanticTokenLessThan);
-    return try semanticTokenDataFromIndex(allocator, rebuilt.items);
+    const data = try semanticTokenDataFromIndex(allocator, rebuilt.items);
+    errdefer allocator.free(data);
+    return .{
+        .data = data,
+        .index = try rebuilt.toOwnedSlice(allocator),
+    };
 }
 
 fn semanticTokenDataFromIndex(
@@ -10079,7 +10081,6 @@ test "semantic token requests serve fresh current collection without zls" {
 }
 
 test "stale semantic token current updates without zls when zig is unchanged" {
-    const uri = "file:///zy.zy";
     const previous_zy =
         \\a
         \\b
@@ -10089,10 +10090,73 @@ test "stale semantic token current updates without zls when zig is unchanged" {
         \\a
         \\b
     ;
-    const zig = "zig\n";
     const previous_data = [_]u32{
         1, 0, 1, 1, 0,
     };
+    try expectSemanticUpdateWithoutZigChange(previous_zy, current_zy, &previous_data, &.{
+        2, 0, 1, 1, 0,
+    });
+}
+
+test "semantic tokens survive formatting an inline impl run without zls" {
+    const source =
+        \\%impl @a() { x(); }
+        \\%impl @long() { y(); }
+        \\%impl @bb() { z(); }
+        \\
+    ;
+    const tree = try parseZitronTreeForTest(source);
+    defer tree.destroy();
+    const formatted = try formatter.format(
+        std.testing.io,
+        testing_allocator,
+        source,
+        tree.rootNode(),
+        .{},
+    );
+    defer testing_allocator.free(formatted);
+    try expectEqualStrings(
+        \\%impl @a()    { x(); }
+        \\%impl @long() { y(); }
+        \\%impl @bb()   { z(); }
+        \\
+    , formatted);
+    try expectSemanticUpdateWithoutZigChange(source, formatted, &.{
+        0, 13, 1, 1, 0,
+        1, 16, 1, 2, 1,
+        1, 14, 1, 3, 0,
+    }, &.{
+        0, 16, 1, 1, 0,
+        1, 16, 1, 2, 1,
+        1, 16, 1, 3, 0,
+    });
+}
+
+test "semantic tokens shift across disjoint edits and discard only intersected tokens" {
+    const before = "a  bb cc dd\nee";
+    const after = "a bb   cXc dd\n\n  ee";
+    try expectSemanticUpdateWithoutZigChange(before, after, &.{
+        0, 0, 1, 1, 0,
+        0, 3, 2, 2, 0,
+        0, 3, 2, 3, 0,
+        0, 3, 2, 4, 0,
+        1, 0, 2, 5, 0,
+    }, &.{
+        0, 0, 1, 1, 0,
+        0, 2, 2, 2, 0,
+        0, 9, 2, 4, 0,
+        2, 2, 2, 5, 0,
+    });
+}
+
+fn expectSemanticUpdateWithoutZigChange(
+    previous_zy: []const u8,
+    current_zy: []const u8,
+    previous_data: []const u32,
+    expected_data: []const u32,
+) !void {
+    const uri = "file:///zy.zy";
+    const zig = "zig\n";
 
     var middleware: Middleware = .{
         .allocator = testing_allocator,
@@ -10107,11 +10171,9 @@ test "stale semantic token current updates without zls when zig is unchanged" {
         .next_generation_id = 1,
     };
     defer middleware.documents.deinit(testing_allocator);
-    const key = try testing_allocator.dupe(u8, uri);
-    errdefer testing_allocator.free(key);
     try middleware.documents.put(
         testing_allocator,
-        key,
+        uri,
         try makeTestDocumentState(
             testing_allocator,
             uri,
@@ -10122,7 +10184,6 @@ test "stale semantic token current updates without zls when zig is unchanged" {
     );
     defer {
         const removed = middleware.documents.fetchRemove(uri).?;
-        testing_allocator.free(removed.key);
         var state = removed.value;
         state.deinit(testing_allocator);
     }
@@ -10133,7 +10194,7 @@ test "stale semantic token current updates without zls when zig is unchanged" {
         1,
         previous_zy,
         zig,
-        &previous_data,
+        previous_data,
     );
 
     var arena_state = ArenaAllocator.init(testing_allocator);
@@ -10146,7 +10207,7 @@ test "stale semantic token current updates without zls when zig is unchanged" {
     try expectEqual(@as(i32, 2), current.version);
     try expectEqualStrings(current_zy, current.zy_text);
     try expectEqualStrings(zig, current.zig_text);
-    try expectEqualSlices(u32, &.{ 2, 0, 1, 1, 0 }, current.zy_data);
+    try expectEqualSlices(u32, expected_data, current.zy_data);
 }
 
 test "stale document dirty range does not under-cover semantic current update" {
@@ -10940,6 +11001,7 @@ test "translates document symbols and drops zig yy symbols" {
 
 const std = @import("std");
 const diff = @import("diff.zig");
+const formatter = @import("zitron-format");
 const dmp = @import("dmp");
 const lsp = @import("lsp");
 const types = lsp.types.flat;
